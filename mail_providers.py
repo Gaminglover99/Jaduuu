@@ -203,8 +203,10 @@ _DEFAULT_SCOPE = "https://graph.microsoft.com/.default offline_access"
 # Folder names dùng tìm OTP — Inbox + Junk vì OpenAI mail thi thoảng vào spam.
 _OTP_FOLDERS = ("Inbox", "Junk Email")
 
-# Microsoft refresh / Graph: timeout tổng 12s, connect 6s — đủ để fail nhanh + retry.
+# read=12s là per-byte-interval, KHÔNG phải tổng response time.
+# Hard cap tổng dùng asyncio.wait_for trong _ensure_access.
 _OUTLOOK_HTTP_TIMEOUT = httpx.Timeout(connect=6.0, read=12.0, write=12.0, pool=6.0)
+_OUTLOOK_REFRESH_TOTAL_TIMEOUT = 15.0  # hard cap cho toàn bộ token refresh (s)
 
 # Sau N lần network/HTTP transient liên tiếp → coi combo này transient-dead trong run hiện tại.
 # Raise terminal error để job kết thúc nhanh thay vì chờ OTP timeout (180s).
@@ -378,7 +380,16 @@ class OutlookMailProvider:
     async def _ensure_access(self, *, log) -> str:
         if self._access_token and time.monotonic() < self._access_expires_at:
             return self._access_token
-        await self._refresh_access(log=log)
+        try:
+            await asyncio.wait_for(
+                self._refresh_access(log=log),
+                timeout=_OUTLOOK_REFRESH_TOTAL_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            raise OutlookProviderUnavailable(
+                f"refresh token request timed out after {_OUTLOOK_REFRESH_TOTAL_TIMEOUT}s "
+                f"(login.microsoftonline.com không phản hồi)"
+            )
         assert self._access_token
         return self._access_token
 
