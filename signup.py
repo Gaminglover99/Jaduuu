@@ -27,7 +27,6 @@ def _build_mail_provider(request: SignupRequest, *, settings) -> MailProvider:
             raise ValueError("mail_provider='outlook' yêu cầu --outlook-combo")
         return build_provider_outlook(
             combo=request.outlook_combo,
-            state_dir=settings.runtime_dir / "outlook_state",
             proxy=request.proxy,
         )
     if request.mail_provider == "gmail_advanced":

@@ -550,23 +550,53 @@ async def _drive_signup_flow(
             t_otp = time.monotonic()
             recipient = request.source_email or request.email
             log(f"[flow] polling OTP (recipient={recipient}) since {poll_started.isoformat()}")
-            
-            # Poll OTP, skip codes đã thử
+
+            # Poll OTP với auto-resend sau 15s không có mail mới
+            _resend_interval = 15.0  # giây giữa các lần resend
+            _last_resend_at = time.monotonic()
+            otp_code = None
             while True:
-                otp_code = await mail_provider.poll_otp(
-                    recipient=recipient,
-                    started_at=poll_started,
-                    timeout_seconds=request.otp_timeout_seconds,
-                    poll_interval_seconds=request.otp_poll_interval_seconds,
-                    log=log,
-                )
-                if otp_code not in tried_codes:
+                # Thử poll nhanh 1 lần (timeout ngắn = poll_interval*2, tối thiểu 8s)
+                _poll_chunk = max(request.otp_poll_interval_seconds * 2, 8.0)
+                _elapsed = time.monotonic() - t_otp
+                if _elapsed >= request.otp_timeout_seconds:
+                    raise BrowserPhaseError(
+                        f"OTP timeout {request.otp_timeout_seconds}s, chỉ nhận được codes cũ"
+                    )
+                _chunk_timeout = min(_poll_chunk, request.otp_timeout_seconds - _elapsed)
+                try:
+                    otp_code = await mail_provider.poll_otp(
+                        recipient=recipient,
+                        started_at=poll_started,
+                        timeout_seconds=_chunk_timeout,
+                        poll_interval_seconds=request.otp_poll_interval_seconds,
+                        log=log,
+                    )
+                except TimeoutError:
+                    otp_code = None
+
+                if otp_code and otp_code not in tried_codes:
                     break
-                log(f"[flow] OTP={otp_code} đã thử rồi, skip và poll tiếp")
-                await asyncio.sleep(request.otp_poll_interval_seconds)
-                # Nếu poll_otp timeout → raise, không loop vô hạn
-                if time.monotonic() - t_otp > request.otp_timeout_seconds:
-                    raise BrowserPhaseError(f"OTP timeout {request.otp_timeout_seconds}s, chỉ nhận được codes cũ")
+
+                if otp_code and otp_code in tried_codes:
+                    log(f"[flow] OTP={otp_code} đã thử rồi, skip và poll tiếp")
+                    otp_code = None
+
+                # Sau 15s không có OTP mới → click Resend trên trang
+                if time.monotonic() - _last_resend_at >= _resend_interval:
+                    log("[flow] 15s không có OTP mới — click 'Resend email' và poll tiếp")
+                    try:
+                        resend_btn = page.locator(
+                            'button:has-text("Resend"), a:has-text("Resend"), '
+                            'button:has-text("resend"), a:has-text("resend")'
+                        ).first
+                        await resend_btn.click(timeout=3000)
+                        log("[flow] clicked 'Resend email' (auto)")
+                        # Reset poll_started sau resend để nhận mail mới nhất
+                        poll_started = datetime.now(timezone.utc).replace(microsecond=0)
+                    except Exception as exc:
+                        log(f"[flow] resend button not found (auto): {exc}")
+                    _last_resend_at = time.monotonic()
             
             otp_seconds_total += time.monotonic() - t_otp
             log(f"[flow] OTP={otp_code} got in {time.monotonic() - t_otp:.1f}s")
