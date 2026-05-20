@@ -32,11 +32,11 @@ def _append_account_log(
 
 
 def _append_link_log(*, session_dir: Path, payment_link: str) -> None:
-    """Append payment_link vào links.txt, các link cách nhau bởi dòng trống."""
+    """Append payment_link vào links.txt, các link cách nhau bởi '\\n'."""
     log_path = session_dir / "links.txt"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8") as f:
-        f.write(f"{payment_link}\n\n")
+        f.write(f"{payment_link}\n")
 
 
 # ── Load .env riêng của gpt_signup_hybrid ─────────────────────────────
@@ -1576,6 +1576,19 @@ class LinkJobManager:
                 self._job_log(job, f"[link] failed: {exc}")
                 self._broadcast_job(job)
                 return
+
+            # Ghi links.txt NGAY khi có url, trước khi update job status
+            import sys
+            try:
+                settings = load_settings()
+                _sess_dir = runtime_session_dir(settings)
+                _links_file = _sess_dir / "links.txt"
+                _links_file.parent.mkdir(parents=True, exist_ok=True)
+                with _links_file.open("a", encoding="utf-8") as _f:
+                    _f.write(f"{url}\n")
+                print(f"[LINK_SAVE] OK → {_links_file}", file=sys.stderr, flush=True)
+            except Exception as _save_exc:
+                print(f"[LINK_SAVE] FAILED: {_save_exc}", file=sys.stderr, flush=True)
 
             job.payment_link = url
             job.status = "success"
