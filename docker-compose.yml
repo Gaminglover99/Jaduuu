@@ -1,0 +1,13 @@
+services:
+  gpt-signup:
+    build: .
+    image: gpt-signup-hybrid
+    ports:
+      - "8089:8089"
+    volumes:
+      - ./runtime:/app/runtime
+      - ./.env:/app/.env:ro
+    restart: unless-stopped
+    shm_size: "512m"
+    environment:
+      - DISPLAY=:99

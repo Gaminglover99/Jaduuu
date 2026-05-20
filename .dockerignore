@@ -1,0 +1,14 @@
+.git
+.venv
+venv
+env
+__pycache__
+*.py[cod]
+*.egg-info
+dist
+build
+runtime/
+.env
+node_modules
+*.har
+.DS_Store

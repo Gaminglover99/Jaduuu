@@ -1,0 +1,9 @@
+pydantic
+typer
+httpx
+curl_cffi>=0.7
+pyotp
+fastapi
+uvicorn
+camoufox
+playwright
