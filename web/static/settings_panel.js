@@ -63,6 +63,7 @@
     dom.btnTestAll = $("proxy-pool-test-all");
     dom.btnSave = $("proxy-pool-save");
     dom.statusLine = $("proxy-pool-status");
+    dom.loginViaProxy = $("proxy-login-via-proxy");
     // Paste modal
     dom.pasteModal = $("proxy-paste-modal");
     dom.pasteTextarea = $("proxy-paste-textarea");
@@ -184,8 +185,38 @@
     dom.statusLine.className = "proxy-pool-status muted" + (kind ? " proxy-pool-status-" + kind : "");
   }
 
+  // ── login_via_proxy toggle (captcha kill-switch) ───────────────────────
+  function loadLoginViaProxy() {
+    if (!dom.loginViaProxy) return;
+    // 404 = key chưa set → mặc định bật (true).
+    api("/api/settings/proxy.login_via_proxy")
+      .then(function (data) {
+        dom.loginViaProxy.checked = data.value !== false;
+      })
+      .catch(function () {
+        dom.loginViaProxy.checked = true;
+      });
+  }
+
+  function saveLoginViaProxy() {
+    if (!dom.loginViaProxy) return;
+    var val = !!dom.loginViaProxy.checked;
+    api("/api/settings/proxy.login_via_proxy", {
+      method: "PUT",
+      body: JSON.stringify({ value: val }),
+    })
+      .then(function () {
+        setStatus("Đăng nhập UPI qua proxy: " + (val ? "BẬT" : "TẮT (Step1 direct)"), "ok");
+      })
+      .catch(function (err) {
+        setStatus("Lưu toggle thất bại: " + err.message, "fail");
+        dom.loginViaProxy.checked = !val;  // revert UI nếu lưu fail
+      });
+  }
+
   // ── Load from backend ──────────────────────────────────────────────────
   function load() {
+    loadLoginViaProxy();
     return api("/api/proxy/pool")
       .then(function (data) {
         state.mode = data.rotation_mode || "round_robin";
@@ -403,6 +434,7 @@
     dom.btnPaste.addEventListener("click", openPaste);
     dom.btnTestAll.addEventListener("click", testAll);
     dom.btnSave.addEventListener("click", save);
+    if (dom.loginViaProxy) dom.loginViaProxy.addEventListener("change", saveLoginViaProxy);
 
     if (dom.tgSave) dom.tgSave.addEventListener("click", saveTelegram);
     if (dom.tgTest) dom.tgTest.addEventListener("click", testTelegram);
