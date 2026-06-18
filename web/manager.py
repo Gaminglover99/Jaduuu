@@ -13,13 +13,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..config import load_settings, runtime_session_dir
+from ..config import load_settings, proxy_env_defaults, runtime_session_dir
 from ..mail_providers import OutlookCombo, OutlookComboError
 from ..mfa_phase import MfaError, enable_2fa
 from ..models import SignupRequest, SignupResult
 from ..signup import run_signup
 from .._browser_retry import NETWORK_ERROR_MARKERS
 from .mail_modes import MailModeParseError, get_spec
+from .proxy_health import _acquire_kwargs, _load_proxy_knobs, acquire_live_proxy
 from .proxy_pool import get_proxy_pool
 
 if TYPE_CHECKING:
@@ -80,6 +81,61 @@ def _append_link_log(*, session_dir: Path, payment_link: str) -> None:
         f.write(f"{payment_link}\n")
 
 
+# ── UPI token export ──────────────────────────────────────────────────
+# Lưu auth artifacts của 1 UPI job ra file để check entitlement (Plus?) SAU
+# khi account upgrade. access_token (JWT) chỉ sống trong RAM + hết hạn sau
+# vài giờ → lưu kèm session_cookies (bền hơn) để re-mint token tươi khi cần.
+# Ghi vào runtime/ (đã .gitignore) — token KHÔNG bao giờ đi qua SSE/to_dict().
+_UPI_TOKEN_DIR = Path(__file__).resolve().parents[1] / "runtime" / "upi_tokens"
+
+
+def _safe_email_slug(email: str) -> str:
+    """Email → tên file an toàn (giữ chữ/số/._-@, ký tự khác → _)."""
+    return "".join(c if (c.isalnum() or c in "._-@") else "_" for c in email) or "unknown"
+
+
+def _export_upi_token(
+    *,
+    email: str,
+    access_token: str,
+    session_cookies: list[dict[str, Any]] | None,
+    proxy: str | None,
+    checkout_session: str | None,
+    amount: int,
+    qr_produced: bool,
+    job_ok: bool,
+) -> Path:
+    """Ghi token artifacts của 1 job ra runtime/upi_tokens/<email>.json (latest-wins).
+
+    Atomic write (tmp + replace). Trả path đã ghi. Caller wrap try/except —
+    IO lỗi KHÔNG được làm fail job (mirror accounts.txt best-effort).
+    """
+    _UPI_TOKEN_DIR.mkdir(parents=True, exist_ok=True)
+    path = _UPI_TOKEN_DIR / f"{_safe_email_slug(email)}.json"
+    payload = {
+        "email": email,
+        "access_token": access_token,
+        "session_cookies": session_cookies,
+        "proxy": proxy,
+        "checkout_session": checkout_session or None,
+        "amount": amount,
+        "qr_produced": qr_produced,
+        "job_ok": job_ok,
+        "exported_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    # File chứa access_token + proxy creds + cookies → 0600 (chmod tmp TRƯỚC
+    # replace để file cuối kế thừa perm, tránh cửa sổ 0644). Best-effort: FS
+    # không hỗ trợ chmod (vd Windows) thì bỏ qua.
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(path)  # atomic — đọc khi check không bao giờ thấy file dở
+    return path
+
+
 # ── Load .env riêng của gpt_signup_hybrid ─────────────────────────────
 def _load_hybrid_env() -> dict[str, str]:
     """Đọc gpt_signup_hybrid/.env (cùng thư mục package root)."""
@@ -118,16 +174,13 @@ _OUTLOOK_COMBO_MODES = frozenset({"outlook", "dongvanfb"})
 
 
 def _mask_proxy(proxy: str | None) -> str:
-    """Mask user:pass trong proxy URL cho log. None/empty → 'direct'."""
-    if not proxy:
-        return "direct"
-    if "@" in proxy:
-        scheme_split = proxy.split("://", 1)
-        if len(scheme_split) == 2:
-            scheme, rest = scheme_split
-            _, _, host = rest.partition("@")
-            return f"{scheme}://***@{host}"
-    return proxy
+    """Mask user:pass trong proxy URL cho log — delegate canonical (DRY).
+
+    Canonical ``proxy_format.mask_proxy`` mask cả shape không scheme (``u:p@h:1``)
+    lẫn SID-username, chặt hơn impl cũ (không regression cho URL có scheme).
+    """
+    from .proxy_format import mask_proxy
+    return mask_proxy(proxy)
 
 
 def _is_proxy_network_error(exc_or_msg) -> bool:
@@ -145,19 +198,44 @@ def _is_proxy_network_error(exc_or_msg) -> bool:
     return any(marker in msg for marker in NETWORK_ERROR_MARKERS)
 
 
-def _resolve_job_proxy() -> str | None:
-    """Resolve proxy cho 1 job từ proxy pool (round_robin/random).
+# Proxy knob cache — set ở apply_settings (startup + on-change). Load 1 lần,
+# tránh đọc .env per acquire-retry (F-H). None = chưa hydrate → fallback defaults.
+_PROXY_KNOBS_CACHE: dict | None = None
 
-    - Pool có proxy live → pick 1 để tránh trùng IP giữa các job.
-    - Pool rỗng / hết proxy live → None (direct).
 
-    Proxy pool là nguồn cấu hình proxy DUY NHẤT (single source of truth) —
-    không còn proxy đơn riêng lẻ.
+def _hydrate_proxy_knobs_from_settings(settings: dict) -> None:
+    """Cache 7 proxy knob từ Settings store (UI) + .env defaults. Idempotent."""
+    global _PROXY_KNOBS_CACHE  # noqa: PLW0603
+    _PROXY_KNOBS_CACHE = _load_proxy_knobs(settings, env_defaults=proxy_env_defaults())
+
+
+def _current_proxy_knobs() -> dict:
+    """Knob hiện hành cho 1 job.
+
+    Đọc TƯƠI từ Settings store mỗi lần gọi (1 lần/job — caller cache trên
+    ``job._proxy_knobs``, retry reuse nên KHÔNG vi phạm F-H per-retry) → toggle
+    ``proxy.login_via_proxy`` (captcha kill-switch) có hiệu lực ngay, không cần
+    restart. Store không sẵn → fallback cache (apply_settings) → default + .env.
     """
-    pool = get_proxy_pool()
-    if pool.is_active():
-        return pool.pick()
-    return None
+    try:
+        from ..db import get_engine, get_settings_repo
+        store = get_settings_repo(get_engine()).list()
+        return _load_proxy_knobs(store, env_defaults=proxy_env_defaults())
+    except Exception:  # noqa: BLE001 — DB chưa mở / lỗi → fallback
+        if _PROXY_KNOBS_CACHE is not None:
+            return _PROXY_KNOBS_CACHE
+        return _load_proxy_knobs({}, env_defaults=proxy_env_defaults())
+
+
+async def _resolve_job_proxy(log=None, *, knobs: dict | None = None) -> tuple[str | None, str | None]:
+    """Resolve proxy live cho 1 job qua health-check loop (acquire_live_proxy).
+
+    Trả ``(concrete_url, raw_line)``: url cho replay cùng IP, raw_line cho
+    mark_dead key. Pool rỗng/toàn-dead **hoặc** cạn max_tries → ``(None, None)``
+    (caller → direct). ``knobs`` truyền sẵn (load 1 lần/job, F-H) — None thì lấy cache.
+    """
+    knobs = knobs or _current_proxy_knobs()
+    return await acquire_live_proxy(get_proxy_pool(), log=log, **_acquire_kwargs(knobs))
 
 
 async def run_with_proxy_rotation(
@@ -189,6 +267,8 @@ async def run_with_proxy_rotation(
     Returns:
         Giá trị trả về của ``func`` ở lần thành công đầu tiên.
     """
+    from .proxy_format import materialize_proxy
+
     pool = get_proxy_pool()
     if not pool.is_active():
         return await func(None)
@@ -197,19 +277,27 @@ async def run_with_proxy_rotation(
     last_exc: Exception | None = None
 
     for _ in range(attempts):
-        proxy = pool.pick()
+        proxy = pool.pick()  # raw line/template
         if proxy is None:
             break  # hết proxy live
-        if log:
-            log(f"[proxy] dùng {_mask_proxy(proxy)}")
+        # Pool lưu raw line → materialize concrete URL trước khi feed curl_cffi (F-C).
         try:
-            return await func(proxy)
+            url = materialize_proxy(proxy)
+        except ValueError:
+            if log:
+                log(f"[proxy] bad format {_mask_proxy(proxy)} — loại khỏi pool")
+            pool.mark_dead(proxy)  # mark_dead key = raw line
+            continue
+        if log:
+            log(f"[proxy] dùng {_mask_proxy(url)}")
+        try:
+            return await func(url)
         except Exception as exc:  # noqa: BLE001
             if not _is_proxy_network_error(exc):
                 # Lỗi nghiệp vụ (Stripe decline, session expired...) → không retry.
                 raise
             last_exc = exc
-            if pool.mark_dead(proxy) and log:
+            if pool.mark_dead(proxy) and log:  # mark_dead key = raw line
                 log(f"[proxy] {_mask_proxy(proxy)} lỗi network — loại khỏi pool")
 
     if last_exc is not None:
@@ -227,6 +315,8 @@ def _hydrate_proxy_pool_from_settings(settings: dict) -> None:
     mode = settings.get("proxy.rotation_mode") if "proxy.rotation_mode" in settings else None
     if proxies is not None or mode is not None:
         get_proxy_pool().configure(proxies, mode=mode)
+    # Cache 7 proxy health/acquire knob (UI store > .env > default) — load 1 lần.
+    _hydrate_proxy_knobs_from_settings(settings)
 
 
 def _seed_proxy_pool_from_env() -> None:
@@ -539,25 +629,27 @@ class JobManager:
             raise ValueError("job_timeout phải trong [30, 600]")
         self._job_timeout = float(seconds)
 
-    def _begin_job_proxy(self, job: "Job", log) -> str | None:
-        """Resolve proxy cho 1 job từ proxy pool (round_robin/random).
+    async def _begin_job_proxy(self, job: "Job", log) -> str | None:
+        """Resolve proxy live qua health-check; set transient fields cho job.
 
-        Lưu vào ``job._active_proxy`` (transient) để error handler mark-dead
-        đúng proxy. Log proxy đang dùng (đã mask credential).
+        ``_active_proxy`` = concrete URL (replay cùng IP); ``_active_proxy_line`` =
+        raw line (mark_dead key, F-J). Knob load 1 lần/job → cache ``_proxy_knobs``
+        (F-H). acquire_live_proxy tự log live/rotate/dead qua ``log``.
         """
-        proxy = _resolve_job_proxy()
-        job._active_proxy = proxy  # type: ignore[attr-defined]
-        if proxy:
-            log(f"[proxy] using {_mask_proxy(proxy)}")
-        return proxy
+        knobs = getattr(job, "_proxy_knobs", None) or _current_proxy_knobs()
+        job._proxy_knobs = knobs  # type: ignore[attr-defined]
+        url, line = await _resolve_job_proxy(log, knobs=knobs)
+        job._active_proxy = url  # type: ignore[attr-defined]
+        job._active_proxy_line = line  # type: ignore[attr-defined]
+        return url
 
     def _note_proxy_failure(self, job: "Job", exc_or_msg) -> None:
-        """Mark proxy chết nếu lỗi là network/proxy → loại khỏi vòng xoay."""
-        proxy = getattr(job, "_active_proxy", None)
-        if proxy and _is_proxy_network_error(exc_or_msg):
-            if get_proxy_pool().mark_dead(proxy):
+        """Mark proxy line chết nếu lỗi network → key = raw line (_active_proxy_line, F-J)."""
+        line = getattr(job, "_active_proxy_line", None)
+        if line and _is_proxy_network_error(exc_or_msg):
+            if get_proxy_pool().mark_dead(line):
                 self._job_log(
-                    job, f"[proxy] {_mask_proxy(proxy)} lỗi network — loại khỏi pool"
+                    job, f"[proxy] {_mask_proxy(line)} lỗi network — loại khỏi pool"
                 )
 
     @property
@@ -1118,12 +1210,21 @@ class JobManager:
 
         url: str | None = None
         last_err: Exception | None = None
+        # Acquire proxy live 1 lần TRƯỚC loop (F-H/F-M): reuse cho cả 2 attempt,
+        # KHÔNG re-acquire mỗi attempt (tránh 2×max_tries probe). Set transient fields
+        # để _note_proxy_failure mark_dead đúng raw line.
+        rerun_url, rerun_line = await _resolve_job_proxy(
+            lambda m: self._job_log(job, m),
+            knobs=getattr(job, "_proxy_knobs", None),
+        )
+        job._active_proxy = rerun_url  # type: ignore[attr-defined]
+        job._active_proxy_line = rerun_line  # type: ignore[attr-defined]
         # 2 attempts × 30s timeout × 1.5s sleep
         for attempt in range(1, 3):
             try:
                 url = await asyncio.wait_for(
                     get_checkout_url(
-                        access_token, proxy=_resolve_job_proxy(), region=region_resolved,
+                        access_token, proxy=rerun_url, region=region_resolved,
                     ),
                     timeout=30.0,
                 )
@@ -1353,11 +1454,18 @@ class JobManager:
             on_enroll_cb = _make_on_enroll_callback(
                 self._session_repo, email=job.email, log=log,
             )
+            # Branch B resumable: KHÔNG chạy _begin_job_proxy → acquire 1 lần ở đây
+            # (giữ proxy invariant trên resume, F-T). Set transient fields cho mark_dead.
+            twofa_url, twofa_line = await _resolve_job_proxy(
+                log, knobs=getattr(job, "_proxy_knobs", None),
+            )
+            job._active_proxy = twofa_url  # type: ignore[attr-defined]
+            job._active_proxy_line = twofa_line  # type: ignore[attr-defined]
             try:
                 mfa_result = await enable_2fa(
                     access_token=access_token,
                     cookies=sdata.get("cookies"),
-                    proxy=_resolve_job_proxy(),
+                    proxy=twofa_url,
                     pending_enrollment=pending,
                     on_enroll=on_enroll_cb,
                     log=log,
@@ -1571,7 +1679,7 @@ class JobManager:
                 self._job_log(job, msg)
 
             log(f"[mode] {job.mail_mode}")
-            job_proxy = self._begin_job_proxy(job, log)
+            job_proxy = await self._begin_job_proxy(job, log)
 
             # Build SignupRequest qua registry spec
             spec = get_spec(job.mail_mode)
@@ -2528,21 +2636,23 @@ class SessionJobManager:
         job = self.jobs.get(job_id)
         return list(job.log_lines) if job else []
 
-    def _begin_job_proxy(self, job: SessionJob, log) -> str | None:
-        """Resolve proxy cho 1 job từ proxy pool (round_robin/random)."""
-        proxy = _resolve_job_proxy()
-        job._active_proxy = proxy  # type: ignore[attr-defined]
-        if proxy:
-            log(f"[proxy] using {_mask_proxy(proxy)}")
-        return proxy
+    async def _begin_job_proxy(self, job: SessionJob, log) -> str | None:
+        """Resolve proxy live qua health-check; set _active_proxy (URL) +
+        _active_proxy_line (raw, mark_dead key F-J); cache _proxy_knobs (F-H)."""
+        knobs = getattr(job, "_proxy_knobs", None) or _current_proxy_knobs()
+        job._proxy_knobs = knobs  # type: ignore[attr-defined]
+        url, line = await _resolve_job_proxy(log, knobs=knobs)
+        job._active_proxy = url  # type: ignore[attr-defined]
+        job._active_proxy_line = line  # type: ignore[attr-defined]
+        return url
 
     def _note_proxy_failure(self, job: SessionJob, exc_or_msg) -> None:
-        """Mark proxy chết nếu lỗi là network/proxy → loại khỏi vòng xoay."""
-        proxy = getattr(job, "_active_proxy", None)
-        if proxy and _is_proxy_network_error(exc_or_msg):
-            if get_proxy_pool().mark_dead(proxy):
+        """Mark proxy line chết nếu lỗi network → key = raw line (_active_proxy_line, F-J)."""
+        line = getattr(job, "_active_proxy_line", None)
+        if line and _is_proxy_network_error(exc_or_msg):
+            if get_proxy_pool().mark_dead(line):
                 self._job_log(
-                    job, f"[proxy] {_mask_proxy(proxy)} lỗi network — loại khỏi pool"
+                    job, f"[proxy] {_mask_proxy(line)} lỗi network — loại khỏi pool"
                 )
 
     async def _run_job(self, job: SessionJob) -> None:
@@ -2581,7 +2691,7 @@ class SessionJobManager:
             def log(msg: str) -> None:
                 self._job_log(job, msg)
 
-            job_proxy = self._begin_job_proxy(job, log)
+            job_proxy = await self._begin_job_proxy(job, log)
 
             # Get Session fix cứng dùng pure_request (HTTP-only, không browser).
             from ..session_phase import get_session_pure_request
@@ -3484,21 +3594,23 @@ class LinkJobManager:
         job = self.jobs.get(job_id)
         return list(job.log_lines) if job else []
 
-    def _begin_job_proxy(self, job: LinkJob, log) -> str | None:
-        """Resolve proxy cho 1 job từ proxy pool (round_robin/random)."""
-        proxy = _resolve_job_proxy()
-        job._active_proxy = proxy  # type: ignore[attr-defined]
-        if proxy:
-            log(f"[proxy] using {_mask_proxy(proxy)}")
-        return proxy
+    async def _begin_job_proxy(self, job: LinkJob, log) -> str | None:
+        """Resolve proxy live qua health-check; set _active_proxy (URL) +
+        _active_proxy_line (raw, mark_dead key F-J); cache _proxy_knobs (F-H)."""
+        knobs = getattr(job, "_proxy_knobs", None) or _current_proxy_knobs()
+        job._proxy_knobs = knobs  # type: ignore[attr-defined]
+        url, line = await _resolve_job_proxy(log, knobs=knobs)
+        job._active_proxy = url  # type: ignore[attr-defined]
+        job._active_proxy_line = line  # type: ignore[attr-defined]
+        return url
 
     def _note_proxy_failure(self, job: LinkJob, exc_or_msg) -> None:
-        """Mark proxy chết nếu lỗi là network/proxy → loại khỏi vòng xoay."""
-        proxy = getattr(job, "_active_proxy", None)
-        if proxy and _is_proxy_network_error(exc_or_msg):
-            if get_proxy_pool().mark_dead(proxy):
+        """Mark proxy line chết nếu lỗi network → key = raw line (_active_proxy_line, F-J)."""
+        line = getattr(job, "_active_proxy_line", None)
+        if line and _is_proxy_network_error(exc_or_msg):
+            if get_proxy_pool().mark_dead(line):
                 self._job_log(
-                    job, f"[proxy] {_mask_proxy(proxy)} lỗi network — loại khỏi pool"
+                    job, f"[proxy] {_mask_proxy(line)} lỗi network — loại khỏi pool"
                 )
 
     async def _run_job(self, job: LinkJob) -> None:
@@ -3537,7 +3649,7 @@ class LinkJobManager:
             def log(msg: str) -> None:
                 self._job_log(job, msg)
 
-            job_proxy = self._begin_job_proxy(job, log)
+            job_proxy = await self._begin_job_proxy(job, log)
 
             # ── Resolve access_token theo mode ──
             access_token: str | None = None
@@ -3832,6 +3944,13 @@ class UpiJob:
     # restart server (UpiJob vốn không persist DB).
     _access_token: str | None = field(default=None, repr=False)
     _session_cookies: list[dict[str, Any]] | None = field(default=None, repr=False)
+    # Proxy concrete URL đã mint access_token (= IP login Step1, F-A). Lưu để
+    # replay Bearer entitlement-check qua đúng IP (tránh 403/correlation) + ghi
+    # vào token export. repr=False + KHÔNG vào to_dict() — không leak.
+    _active_proxy: str | None = field(default=None, repr=False)
+    # Raw pool line (mark_dead key, F-J) + knob cache (load 1 lần/job, F-H).
+    _active_proxy_line: str | None = field(default=None, repr=False)
+    _proxy_knobs: dict | None = field(default=None, repr=False)
     # Cache kết quả check-session gần nhất để frontend không phải re-fetch khi
     # user mở lại UI / re-render. None = chưa check bao giờ.
     plan_check: dict[str, Any] | None = None
@@ -4131,10 +4250,13 @@ class UpiJobManager:
         khi step 1 (login) thành công, KHÔNG persist DB nên mất khi restart
         server.
 
+        Plan đọc LIVE từ /backend-api entitlement (Bearer accessToken), fallback
+        về plan trong /api/auth/session cache nếu live fail.
+
         Trả dict với keys:
             ok: bool
             plan: str | None     (e.g. "plus", "free", "team")
-            is_plus: bool        (heuristic: plan chứa "plus")
+            is_plus: bool        (live: strict Plus-only; fallback: plan chứa "plus")
             expires: str | None  (ISO timestamp từ session.expires)
             checked_at: int      (unix seconds)
             error: str | None    (chỉ khi ok=False)
@@ -4167,7 +4289,11 @@ class UpiJobManager:
             self._broadcast_job(job)
             return result
 
-        from ..session_phase import fetch_session_via_http, SessionError
+        from ..session_phase import (
+            fetch_session_via_http,
+            fetch_account_entitlement,
+            SessionError,
+        )
 
         try:
             data = await fetch_session_via_http(
@@ -4202,8 +4328,29 @@ class UpiJobManager:
             self._broadcast_job(job)
             return result
 
-        plan = _extract_plan_from_session(data)
-        is_plus = bool(plan and "plus" in plan.lower())
+        # Plan đọc LIVE từ /backend-api entitlement (Bearer): phản ánh trạng thái
+        # subscription thật trong DB, không bị trễ như planType cache trong
+        # /api/auth/session JWT (badge kẹt FREE sau khi UPI pump lên Plus). Session
+        # JSON ở trên giờ chỉ còn dùng cho `expires` + accessToken dự phòng.
+        token = job._access_token or (data.get("accessToken") if isinstance(data, dict) else None)
+        try:
+            ent = await fetch_account_entitlement(
+                access_token=token,
+                proxy=job._active_proxy,  # None = IP trần (đã verify vẫn 200)
+                timeout=20.0,
+            )
+            plan = ent.get("plan")
+            is_plus = bool(ent.get("is_plus"))
+        except SessionError as exc:
+            # Live fail → fallback đọc plan từ session cache (kém tươi nhưng còn
+            # tốt hơn không có gì). exc đã scrub token + chỉ kèm status code.
+            self._job_log(job, f"[check-plan] entitlement live fail, fallback session: {exc}")
+            plan = _extract_plan_from_session(data)
+            is_plus = bool(plan and "plus" in plan.lower())
+
+        # `expires` giữ nguồn session-expiry như cũ — KHÔNG đổi sang subscription
+        # expires_at để field không mang 2 nghĩa (frontend countdown đọc
+        # qr_expires_at riêng, không dùng field này).
         expires_raw = data.get("expires") if isinstance(data, dict) else None
         expires_str = expires_raw if isinstance(expires_raw, str) else None
         result = {
@@ -4310,8 +4457,22 @@ class UpiJobManager:
             def log(msg: str) -> None:
                 self._job_log(job, msg)
 
-            # Lấy proxy_pool từ singleton (hot-load — user vừa cập nhật là dùng ngay).
-            proxy_pool = list(get_proxy_pool().live_entries())
+            # Acquire proxy live cho LOGIN Step1 — health-checked + materialized.
+            # Gate bằng login_via_proxy (captcha kill-switch, Validation S1): knob
+            # off → login_url=None (Step1 direct, rollback behavior-change).
+            knobs = getattr(job, "_proxy_knobs", None) or _current_proxy_knobs()
+            job._proxy_knobs = knobs
+            if knobs["login_via_proxy"]:
+                login_url, login_line = await _resolve_job_proxy(log, knobs=knobs)
+            else:
+                login_url, login_line = (None, None)
+            # raw_pool (templates) cho approve lazy-materialize-per-batch + giữ len>1
+            # cho _proxy_advance_enabled (F-B). Hot-load: user vừa cập nhật là dùng ngay.
+            raw_pool = list(get_proxy_pool().live_entries())
+            # _active_proxy = concrete login URL (= IP token-export replay, F-A);
+            # _active_proxy_line = raw line (mark_dead key, F-J).
+            job._active_proxy = login_url
+            job._active_proxy_line = login_line
 
             _UPI_QR_DIR.mkdir(parents=True, exist_ok=True)
             qr_out_path = _UPI_QR_DIR / f"{job.id}.png"
@@ -4321,7 +4482,8 @@ class UpiJobManager:
                     email=job.email,
                     password=job.password,
                     secret=job.secret,
-                    proxy_pool=proxy_pool,
+                    proxy_pool=raw_pool,
+                    login_proxy=login_url,
                     approve_retries=self._approve_retries,
                     qr_out_path=qr_out_path,
                     log=log,
@@ -4350,6 +4512,27 @@ class UpiJobManager:
             job._session_cookies = result.session_cookies
             # Reset plan_check cũ (có thể còn từ retry trước).
             job.plan_check = None
+
+            # Export token artifacts ra file để check entitlement (Plus?) SAU khi
+            # account upgrade — token chỉ sống trong RAM, mất khi restart. Export
+            # mọi job có access_token (login OK, kể cả khi QR/approve fail) vì tỉ
+            # lệ ra QR thấp. Best-effort: IO lỗi KHÔNG làm fail job; log không in
+            # giá trị token (chỉ tên file).
+            if result.access_token:
+                try:
+                    out = _export_upi_token(
+                        email=job.email,
+                        access_token=result.access_token,
+                        session_cookies=result.session_cookies,
+                        proxy=job._active_proxy,
+                        checkout_session=result.checkout_session,
+                        amount=result.amount,
+                        qr_produced=bool(result.qr_path),
+                        job_ok=result.ok,
+                    )
+                    self._job_log(job, f"[token] export → runtime/upi_tokens/{out.name}")
+                except Exception as exc:  # noqa: BLE001
+                    self._job_log(job, f"[token] export fail: {type(exc).__name__}: {exc}")
 
             if result.ok:
                 job.status = "success"
@@ -4386,13 +4569,12 @@ class UpiJobManager:
             self._broadcast_job(job)
         except Exception as exc:
             error_msg = f"{type(exc).__name__}: {exc}"
-            # Mark proxy chết nếu phù hợp.
+            # Mark proxy chết nếu lỗi network — key = raw line login đã dùng (F-J),
+            # KHÔNG live_entries()[0] (có thể không phải proxy login thực tế).
             if _is_proxy_network_error(exc):
-                pool = get_proxy_pool()
-                # Best-effort — runner đã ưu tiên proxy[0] khi cần.
-                for p in list(pool.live_entries())[:1]:
-                    if pool.mark_dead(p):
-                        self._job_log(job, f"[proxy] {_mask_proxy(p)} lỗi network — loại khỏi pool")
+                line = getattr(job, "_active_proxy_line", None)
+                if line and get_proxy_pool().mark_dead(line):
+                    self._job_log(job, f"[proxy] {_mask_proxy(line)} lỗi network — loại khỏi pool")
             job.status = "error"
             job.error = error_msg
             job.finished_at = time.time()
