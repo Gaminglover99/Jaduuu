@@ -871,7 +871,6 @@ async def get_session_pure_request(
         _step_auth_url,
         _get_sentinel_token,
         _common_headers,
-        _step_authorize_continue,
         _step_follow_redirects,
         _consume_callback,
         _get_session_tokens,
@@ -879,7 +878,6 @@ async def get_session_pure_request(
         _step_verify_otp,
         _is_tls_error,
         _IMPERSONATE_CANDIDATES,
-        RequestPhaseError,
         USER_AGENT,
     )
     from .user_agent_profile import (
@@ -929,12 +927,96 @@ async def get_session_pure_request(
                     if idx > 0:
                         log(f"[session-req] TLS rotation: retrying with impersonate={imp}")
                     did = str(__import__('uuid').uuid4())
+                    # ── Anti-detection warming (giống reference) ──
+                    # PRE-SET oai-did cookie TRƯỚC mọi request để server thấy
+                    # device_id consistent ngay từ đầu. Nếu không pre-set, server
+                    # tự cấp oai-did khác → mismatch với ext-oai-did query param
+                    # → /password/verify reject "invalid_state".
+                    try:
+                        sess.cookies.set("oai-did", did, domain="chatgpt.com")
+                    except Exception:
+                        pass
+                    _warm_ua_headers = {
+                        "User-Agent": USER_AGENT,
+                        "sec-ch-ua": _SEC_CH_UA,
+                        "sec-ch-ua-mobile": _SEC_CH_UA_MOBILE,
+                        "sec-ch-ua-platform": _SEC_CH_UA_PLATFORM,
+                        "Accept-Language": "en-US,en;q=0.9",
+                    }
+                    try:
+                        sess.get(
+                            "https://chatgpt.com/",
+                            headers={
+                                **_warm_ua_headers,
+                                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                                "Sec-Fetch-Mode": "navigate",
+                                "Sec-Fetch-Dest": "document",
+                                "Upgrade-Insecure-Requests": "1",
+                            },
+                            timeout=20,
+                            allow_redirects=True,
+                        )
+                        sess.get(
+                            "https://chatgpt.com/backend-anon/accounts/check/v4-2023-04-27",
+                            params={"timezone_offset_min": -420},
+                            headers={
+                                **_warm_ua_headers,
+                                "Accept": "*/*",
+                                "Referer": "https://chatgpt.com/",
+                                "oai-device-id": did,
+                            },
+                            timeout=20,
+                        )
+                        sess.get(
+                            "https://chatgpt.com/api/auth/providers",
+                            headers={
+                                **_warm_ua_headers,
+                                "Accept": "*/*",
+                                "Referer": "https://chatgpt.com/",
+                            },
+                            timeout=20,
+                        )
+                    except Exception as _w_exc:
+                        log(f"[session-req] warming non-fatal: {_w_exc}")
+
+                    # Sau warming, server có thể đã re-issue oai-did cookie. Đọc lại
+                    # để dùng làm device_id chuẩn (cookie ↔ ext-oai-did query param
+                    # phải MATCH, mismatch sẽ gây invalid_state).
+                    did = sess.cookies.get("oai-did", "") or did
                     csrf = _step_csrf(sess, log)
-                    au = _step_auth_url(
-                        sess, csrf, log,
-                        device_id=did,
-                        login_hint=email if use_login_hint else "",
+                    # Local signin/openai (KHÔNG dùng _step_auth_url) để inject
+                    # auth_session_logging_id + ext-passkey-client-capabilities="11111"
+                    # giống reference chatgpt-checkout-replay.py. Thiếu
+                    # auth_session_logging_id → server không track auth session đúng
+                    # → /api/accounts/password/verify reject "invalid_state".
+                    from urllib.parse import urlencode as _urlencode
+                    _au_params = {
+                        "prompt": "login",
+                        "ext-passkey-client-capabilities": "11111",
+                        "ext-oai-did": did,
+                        "auth_session_logging_id": str(__import__('uuid').uuid4()),
+                        "screen_hint": "login_or_signup",
+                    }
+                    if use_login_hint:
+                        _au_params["login_hint"] = email
+                    _au_headers = _common_headers("https://chatgpt.com/auth/login")
+                    _au_headers["Content-Type"] = "application/x-www-form-urlencoded"
+                    _au_resp = sess.post(
+                        "https://chatgpt.com/api/auth/signin/openai?" + _urlencode(_au_params),
+                        headers=_au_headers,
+                        data={
+                            "csrfToken": csrf,
+                            "callbackUrl": "https://chatgpt.com/",
+                            "json": "true",
+                        },
+                        timeout=30,
                     )
+                    if _au_resp.status_code != 200:
+                        raise SessionError(f"signin/openai failed: HTTP {_au_resp.status_code}")
+                    au = (_au_resp.json() or {}).get("url", "")
+                    if not au:
+                        raise SessionError("signin/openai: no URL in response")
+                    log(f"[session-req] auth URL: {au[:80]}...")
                     # OAuth init: GET authorize MIMIC top-level navigation của browser
                     # (sec-fetch-* + upgrade-insecure-requests + referer chatgpt.com/).
                     # GET authorize KHÔNG có sec-fetch-mode=navigate sẽ bị xử như
@@ -983,13 +1065,26 @@ async def get_session_pure_request(
                 return "password"
             if "/email-verification" in land_url:
                 return "otp"
+            # MFA challenge ngụ ý session đã qua password ở lần trước
+            # (cookie còn sống) → tiếp tục branch password để vào nhánh MFA.
+            if "/mfa-challenge" in land_url:
+                return "password"
+            # Passkey enrollment screen → tài khoản đã authed, chỉ cần skip
+            # passkey để lấy callback. Re-use password branch (sẽ tự rơi
+            # vào nhánh reauthorize do continue_url rỗng).
+            if "/login-enroll-passkey" in land_url:
+                return "password"
             return ""
 
         # ─────────────────────────────────────────────────────────────
-        # Fast path: bootstrap WITH login_hint. Nếu account tồn tại + có
-        # password, server thường redirect thẳng tới /log-in/password →
-        # skip authorize/continue (tránh bug HTTP 409 invalid_state khi
-        # state machine đã pre-set bởi login_hint).
+        # Bootstrap WITH login_hint (giống reference chatgpt-checkout-replay.py):
+        # POST /api/auth/signin/openai?login_hint=email → GET authorize URL
+        # với allow_redirects=True. Server tự redirect tới /log-in/password
+        # (account có password) hoặc /email-verification (passwordless).
+        #
+        # KHÔNG dùng authorize/continue fallback nữa — endpoint đó trả
+        # HTTP 409 invalid_state khi state machine đã pre-set bởi login_hint
+        # (verified empirically với batch outlook combos).
         # ─────────────────────────────────────────────────────────────
         session, device_id, auth_url, landing = _do_bootstrap(use_login_hint=True)
         log(f"[session-req] landing: {landing[:90]!r}")
@@ -998,69 +1093,47 @@ async def get_session_pure_request(
         continue_url = ""
         flow = _detect_flow_from_landing(landing)
 
-        # ─────────────────────────────────────────────────────────────
-        # Fallback: landing không xác định → re-bootstrap KHÔNG login_hint
-        # để state machine ở "đợi email submission", rồi gọi authorize/continue
-        # clean. Đây là lý do bug "invalid_state HTTP 409" — gọi
-        # authorize/continue với email khi server đã pre-set login_hint sẽ
-        # bị reject vì state đã ở step sau.
-        # ─────────────────────────────────────────────────────────────
+        # Landing không khớp pattern nào → assume password flow (input combo
+        # luôn có password). password/verify sẽ tự reject với HTTP 4xx nếu
+        # state thật sự sai, error sẽ rõ ràng hơn 409 invalid_state.
         if not flow:
-            log("[session-req] landing không xác định — re-bootstrap KHÔNG login_hint để gọi authorize/continue clean...")
-            try:
-                session.close()
-            except Exception:
-                pass
-            session, device_id, auth_url, landing = _do_bootstrap(use_login_hint=False)
-            log(f"[session-req] retry landing: {landing[:90]!r}")
-            flow = _detect_flow_from_landing(landing)
-
-            if not flow:
-                # State machine giờ clean (no login_hint preset) → authorize/continue
-                # an toàn để drive flow. Vẫn catch 409 invalid_state để báo lỗi rõ.
-                log("[session-req] resolve qua authorize/continue (no login_hint)...")
-                ac_sentinel = _get_sentinel_token(session, device_id, "login", log)
-                try:
-                    ac_data = _step_authorize_continue(
-                        session, email, ac_sentinel,
-                        screen_hint="login",
-                        referer="https://auth.openai.com/log-in",
-                        device_id=device_id,
-                        log=log,
-                    )
-                except RequestPhaseError as exc:
-                    msg = str(exc)
-                    if "HTTP 409" in msg and "invalid_state" in msg:
-                        raise SessionError(
-                            "authorize/continue bị OpenAI từ chối với HTTP 409 invalid_state. "
-                            "State machine không đồng bộ — có thể do proxy chậm khiến state hết hạn "
-                            "hoặc account đang ở flow đặc biệt (passwordless/blocked). "
-                            f"Detail: {msg}"
-                        ) from exc
-                    raise SessionError(f"authorize/continue failed: {msg}") from exc
-                ac_page = ac_data.get("page", {}) if isinstance(ac_data, dict) else {}
-                page_type = (ac_page.get("type") or "").strip()
-                continue_url = (ac_data.get("continue_url") or "").strip()
-                log(f"[session-req] authorize/continue → page_type={page_type!r} continue_url={continue_url[:80]!r}")
-                if page_type == "login_password" or "/log-in/password" in continue_url:
-                    flow = "password"
-                elif page_type in ("email_otp_verification", "email_verification") or "/email-verification" in continue_url:
-                    flow = "otp"
-                else:
-                    raise SessionError(
-                        f"unexpected login state: page_type={page_type!r} landing={landing[:80]!r}"
-                    )
+            log(
+                f"[session-req] landing không nhận diện được ({landing[:120]!r}) — "
+                "assume password flow + thử /api/accounts/password/verify trực tiếp"
+            )
+            flow = "password"
 
         try:
 
             # ── Branch A: password login ──
             if flow == "password":
                 log("[session-req] password login flow...")
+                # Warm sentinel.openai.com sdk.js + frame.html với Referer trỏ về
+                # /log-in/password — reference làm trước khi build token. Giúp
+                # sentinel.openai.com nhận diện token là từ password verify flow.
+                try:
+                    session.get(
+                        "https://sentinel.openai.com/backend-api/sentinel/sdk.js",
+                        headers={"Referer": "https://auth.openai.com/log-in/password"},
+                        timeout=15,
+                    )
+                    session.get(
+                        "https://sentinel.openai.com/backend-api/sentinel/frame.html",
+                        params={"sv": "20260219f9f6"},
+                        headers={"Referer": "https://auth.openai.com/log-in/password"},
+                        timeout=15,
+                    )
+                except Exception as _warm_exc:
+                    log(f"[session-req] sentinel warming non-fatal: {_warm_exc}")
                 headers = _common_headers("https://auth.openai.com/log-in/password")
                 headers["Content-Type"] = "application/json"
                 if device_id:
                     headers["oai-device-id"] = device_id
-                sentinel_pw = _get_sentinel_token(session, device_id, "login", log)
+                # Reference (chatgpt-checkout-replay.py) dùng flow="password_verify"
+                # trước khi gọi /api/accounts/password/verify. Sentinel server map
+                # flow → required action; flow="login" có thể bị reject hoặc trả
+                # token không hợp lệ cho endpoint password verify.
+                sentinel_pw = _get_sentinel_token(session, device_id, "password_verify", log)
                 if sentinel_pw:
                     headers["openai-sentinel-token"] = sentinel_pw
 

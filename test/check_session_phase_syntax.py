@@ -1,4 +1,7 @@
-"""Syntax + import sanity check cho fix get_session_pure_request.
+"""Syntax + invariants check cho get_session_pure_request sau fix HTTP 409.
+
+Fix: bỏ fallback authorize/continue (nguồn của 409 invalid_state), đổi sentinel
+flow "login" → "password_verify" theo reference chatgpt-checkout-replay.py.
 
 Chạy: python3 test/check_session_phase_syntax.py
 """
@@ -25,7 +28,6 @@ def main() -> int:
         return 1
     print(f"[PASS] AST parse — {TARGET.name}", flush=True)
 
-    # Verify get_session_pure_request có _do_bootstrap helper sau khi refactor.
     found_pure = False
     found_helper = False
     found_detect = False
@@ -39,33 +41,40 @@ def main() -> int:
                     elif sub.name == "_detect_flow_from_landing":
                         found_detect = True
 
-    if not found_pure:
-        print("[FAIL] get_session_pure_request không tìm thấy", flush=True)
-        return 1
-    print("[PASS] get_session_pure_request defined", flush=True)
-
-    if not found_helper:
-        print("[FAIL] _do_bootstrap helper không tìm thấy", flush=True)
-        return 1
-    print("[PASS] _do_bootstrap helper defined", flush=True)
-
-    if not found_detect:
-        print("[FAIL] _detect_flow_from_landing helper không tìm thấy", flush=True)
-        return 1
-    print("[PASS] _detect_flow_from_landing helper defined", flush=True)
-
-    # Đảm bảo chuỗi quan trọng tồn tại
-    expectations = [
-        ("re-bootstrap KHÔNG login_hint", "fallback comment"),
-        ("HTTP 409", "409 detection"),
-        ("invalid_state", "invalid_state detection"),
-        ("authorize/continue failed", "passthrough error message"),
-    ]
-    for snippet, label in expectations:
-        if snippet not in src:
-            print(f"[FAIL] thiếu {label!r} ({snippet!r})", flush=True)
+    for ok, name in (
+        (found_pure, "get_session_pure_request"),
+        (found_helper, "_do_bootstrap"),
+        (found_detect, "_detect_flow_from_landing"),
+    ):
+        if not ok:
+            print(f"[FAIL] {name} không tìm thấy", flush=True)
             return 1
-        print(f"[PASS] có chuỗi {label}", flush=True)
+        print(f"[PASS] {name} defined", flush=True)
+
+    # ── Invariants MỚI (after fix) ──
+    must_have = [
+        ('"password_verify"', "sentinel flow = password_verify cho password/verify"),
+        ("/mfa-challenge", "_detect_flow_from_landing nhận diện /mfa-challenge"),
+        ("/login-enroll-passkey", "_detect_flow_from_landing nhận diện /login-enroll-passkey"),
+        ("assume password flow", "fallback assume password thay cho authorize/continue"),
+    ]
+    for snippet, label in must_have:
+        if snippet not in src:
+            print(f"[FAIL] thiếu invariant {label!r} (cần chuỗi {snippet!r})", flush=True)
+            return 1
+        print(f"[PASS] invariant: {label}", flush=True)
+
+    # ── Invariants ĐÃ XOÁ (không được tồn tại nữa) ──
+    must_not_have = [
+        ("_step_authorize_continue", "authorize/continue call (nguồn của HTTP 409)"),
+        ('_get_sentinel_token(session, device_id, "login"', 'sentinel flow="login" trước password verify'),
+        ("re-bootstrap KHÔNG login_hint", "fallback path cũ gây 409"),
+    ]
+    for snippet, label in must_not_have:
+        if snippet in src:
+            print(f"[FAIL] vẫn còn invariant cũ {label!r} (chuỗi {snippet!r}) — chưa xoá fallback gây 409", flush=True)
+            return 1
+        print(f"[PASS] đã xoá: {label}", flush=True)
 
     print("[PASS] all checks ok", flush=True)
     return 0
