@@ -194,6 +194,7 @@ Priority: `os.environ` > `.env` > defaults trong `config.py`.
 - **Refresh token có hard cap 15s** (`_OUTLOOK_REFRESH_TOTAL_TIMEOUT`) — chống treo job khi `login.microsoftonline.com` không phản hồi.
 - **2FA enroll có 2 code path** — signup chính (Branch A trong `manager.py:1120+`) và retry-2fa-only (Branch B trong `manager.py:863+`). Cả 2 đều ghi `.2fa.json` + merge `two_factor` vào session JSON + append `accounts.txt`.
 - **Auth token bind**: khi web bind 0.0.0.0 (non-loopback), token bắt buộc; khi bind 127.0.0.1, token được inject sẵn qua meta tag.
+- **UPI re-login cycle (`upi.max_outer_cycles`, setting UI, default 2, range [1,5])** — khi approve loop của `run_upi_qr_probe` kết thúc mà **mọi attempt là IP/edge reject** (`result=="blocked"` HOẶC http `403/429`, helper `_should_retry_cycle`), tự re-login + checkout/billing/token mới rồi approve lại, tối đa N cycle. KHÔNG retry khi có exception/network (http=None) hay backend `result=="exception"` (transient → tránh login-spam/lockout). `=1` = behavior cũ 100%. Core là `_run_one_cycle` (per-cycle coroutine) + outer loop trong `run_upi_qr_probe`. Manager scale `job_timeout = base × max_cycles`. Validate 4 lớp (Pydantic + manager setter + DB type-validator `db/repositories.py` + runtime clamp ở runner). QR/checkout dùng artifacts cycle cuối; token export = cycle login-OK gần nhất (độc lập cs_live đã chết).
 - **Python 3.11+** — dùng modern typing + `from __future__ import annotations`.
 
 ## Khi thêm features

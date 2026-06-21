@@ -3911,6 +3911,10 @@ def _extract_plan_from_session(session_data: dict[str, Any] | None) -> str | Non
     return None
 _DEFAULT_UPI_JOB_TIMEOUT = 1800.0  # 30 phút — đủ cho 500 retries × 3s + buffer
 _DEFAULT_UPI_APPROVE_RETRIES = 500
+# Số outer-cycle re-login tối đa khi approve loop kết thúc toàn result=blocked.
+# 1 = behavior cũ (không retry). Clamp [1,5] (validate 4 lớp: Pydantic + setter
+# + DB type-validator + runtime clamp ở runner).
+_DEFAULT_UPI_MAX_OUTER_CYCLES = 2
 
 
 @dataclass
@@ -3954,6 +3958,8 @@ class UpiJob:
     # Cache kết quả check-session gần nhất để frontend không phải re-fetch khi
     # user mở lại UI / re-render. None = chưa check bao giờ.
     plan_check: dict[str, Any] | None = None
+    # Số outer-cycle re-login đã chạy (1 = không retry). UI badge ↻ N/M.
+    cycle_count: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -3975,6 +3981,7 @@ class UpiJob:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "plan_check": self.plan_check,
+            "cycle_count": self.cycle_count,
             "can_check_plan": bool(self._session_cookies),
             "duration": (
                 (self.finished_at or time.time()) - self.started_at if self.started_at else None
@@ -4005,6 +4012,7 @@ class UpiJobManager:
         self._max = max_concurrent
         self._job_timeout = _DEFAULT_UPI_JOB_TIMEOUT
         self._approve_retries = _DEFAULT_UPI_APPROVE_RETRIES
+        self._max_outer_cycles = _DEFAULT_UPI_MAX_OUTER_CYCLES
         self._tasks: dict[str, asyncio.Task] = {}
         self._job_queue: asyncio.Queue[str] = asyncio.Queue()
         self._workers: list[asyncio.Task] = []
@@ -4040,6 +4048,15 @@ class UpiJobManager:
             raise ValueError("approve_retries phải trong [1, 2000]")
         self._approve_retries = n
 
+    @property
+    def max_outer_cycles(self) -> int:
+        return self._max_outer_cycles
+
+    def set_max_outer_cycles(self, n: int) -> None:
+        if n < 1 or n > 5:
+            raise ValueError("max_outer_cycles phải trong [1, 5]")
+        self._max_outer_cycles = n
+
     def apply_settings(self, settings: dict) -> None:
         """Hydrate fields từ settings dict (startup boot)."""
         _hydrate_proxy_pool_from_settings(settings)
@@ -4055,6 +4072,10 @@ class UpiJobManager:
             val = int(settings["upi.approve_retries"])
             if 1 <= val <= 2000:
                 self._approve_retries = val
+        if "upi.max_outer_cycles" in settings:
+            val = int(settings["upi.max_outer_cycles"])
+            if 1 <= val <= 5:
+                self._max_outer_cycles = val
 
     # ── SSE broadcast ───────────────────────────────────────────────────
     def _broadcast(self, event: dict[str, Any]) -> None:
@@ -4477,6 +4498,17 @@ class UpiJobManager:
             _UPI_QR_DIR.mkdir(parents=True, exist_ok=True)
             qr_out_path = _UPI_QR_DIR / f"{job.id}.png"
 
+            async def _acquire_login_proxy_cb():
+                # Cycle 2+ re-acquire proxy login mới (health-checked + materialized).
+                # Best-effort: runner nuốt exception → vẫn retry cùng IP nếu fail.
+                return await _resolve_job_proxy(log, knobs=knobs)
+
+            # Auto-scale timeout khi bật retry: cycle 2+ cần chỗ chạy với
+            # approve_retries cao (1 all-blocked cycle ~1500s). base × max_cycles
+            # cho cả wait_for lẫn runner budget-guard (per_cycle = /max_cycles).
+            # max_outer_cycles=1 → effective_timeout = base (giữ behavior cũ).
+            effective_timeout = self._job_timeout * self._max_outer_cycles
+
             result: UpiQrResult = await asyncio.wait_for(
                 run_upi_qr_probe(
                     email=job.email,
@@ -4487,8 +4519,13 @@ class UpiJobManager:
                     approve_retries=self._approve_retries,
                     qr_out_path=qr_out_path,
                     log=log,
+                    max_outer_cycles=self._max_outer_cycles,
+                    acquire_login_proxy=(
+                        _acquire_login_proxy_cb if knobs["login_via_proxy"] else None
+                    ),
+                    job_timeout=effective_timeout,
                 ),
-                timeout=self._job_timeout,
+                timeout=effective_timeout,
             )
 
             # Apply result vào job state.
@@ -4505,6 +4542,12 @@ class UpiJobManager:
             job.confirm_attempts = result.confirm_attempts
             job.approve_attempts = result.approve_attempts
             job.page_refresh_attempts = result.page_refresh_attempts
+            job.cycle_count = result.cycle_count
+            # RT C3 — sync proxy cycle cuối (minted token sau re-login) TRƯỚC token
+            # export + plan-check replay. Outer-loop cycle 2+ đổi IP → token gắn với
+            # IP cycle cuối, không phải login_url cycle-1. Fallback giữ login_url nếu
+            # runner trả None (single-cycle: proxy_used == login_url).
+            job._active_proxy = result.proxy_used or job._active_proxy
             # Lưu auth artifacts (chỉ khi login OK — result luôn có khi tới
             # đây). Ngay cả khi result.ok=False vì approve fail, login đã pass
             # nên cookies + token vẫn dùng để check plan.
@@ -4549,7 +4592,7 @@ class UpiJobManager:
                 await self._notify_telegram(job)
 
         except asyncio.TimeoutError:
-            error_msg = f"timeout {self._job_timeout:.0f}s exceeded"
+            error_msg = f"timeout {self._job_timeout * self._max_outer_cycles:.0f}s exceeded"
             job.status = "error"
             job.error = error_msg
             job.finished_at = time.time()

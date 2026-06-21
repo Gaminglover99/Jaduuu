@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 from time import monotonic
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from ..user_agent_profile import CURL_IMPERSONATE_PRIMARY as _IMPERSONATE
 from .proxy_format import materialize_proxy
@@ -62,6 +62,9 @@ APPROVE_PROXY_BATCH: int = 3
 # Đặt > 0 chỉ khi cần kill switch chống loop vô tận trong môi trường test.
 APPROVE_BACKEND_EXCEPTION_CONSECUTIVE: int = 0
 CONFIRM_VARIANTS: tuple[str, ...] = ("qr_code", "empty", "flow_qr", "intent")
+# Cooldown (giây) giữa 2 outer-cycle re-login khi all-blocked. Phá burst-signature
+# login để tránh khuếch đại lockout do login-spam. Patch về 0 trong test.
+INTER_CYCLE_COOLDOWN: float = 10.0
 
 LogFn = Callable[[str], None]
 
@@ -100,6 +103,8 @@ class UpiQrResult:
     # Concrete proxy URL dùng cho login Step1 (= IP token-export replay, F-A).
     # repr=False + KHÔNG vào to_dict() → không leak ra SSE/UI snapshot.
     proxy_used: str | None = field(default=None, repr=False)
+    # Số outer-cycle đã chạy (1 = không retry; >1 = đã re-login khi all-blocked).
+    cycle_count: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -121,6 +126,7 @@ class UpiQrResult:
             "error": self.error,
             "backend_exception_count": self.backend_exception_count,
             "elapsed_seconds": round(self.elapsed_seconds, 2),
+            "cycle_count": self.cycle_count,
         }
 
 
@@ -367,7 +373,7 @@ def _render_qr_png(payload: str, out_path: Path) -> None:
 
 def _summarize_confirm(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
-        {key: a.get(key) for key in ("variant", "http_status", "ok", "keys", "error")}
+        {key: a.get(key) for key in ("cycle", "variant", "http_status", "ok", "keys", "error")}
         for a in attempts
     ]
 
@@ -377,7 +383,7 @@ def _summarize_approve(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
         {
             key: a.get(key)
             for key in (
-                "variant", "attempt", "proxy", "http_status", "ok",
+                "cycle", "variant", "attempt", "proxy", "http_status", "ok",
                 "result", "error_type", "error", "keys",
             )
         }
@@ -390,7 +396,7 @@ def _summarize_refresh(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
         {
             key: a.get(key)
             for key in (
-                "attempt", "proxy", "http_status", "ok", "error_type", "error", "keys",
+                "cycle", "attempt", "proxy", "http_status", "ok", "error_type", "error", "keys",
             )
         }
         for a in attempts
@@ -961,68 +967,93 @@ def _is_backend_exception(attempt: dict[str, Any]) -> bool:
     return attempt.get("http_status") == 200 and attempt.get("result") == "exception"
 
 
+def _is_retryable_reject(attempt: dict[str, Any]) -> bool:
+    """Attempt thuộc loại 'IP/edge/risk reject' mà re-login + IP mới có thể fix.
+
+    = Stripe ``result=="blocked"`` (risk reject) HOẶC ``http_status in (403, 429)``
+    (Cloudflare/edge chặn IP/rate-limit). KHÔNG gồm:
+      - exception/network (``http_status is None``) — transient, re-login spam → lockout;
+      - backend ``result=="exception"`` (http 200) — server hiccup, không phải IP;
+      - approved / http khác (500…) — không phải tín hiệu đổi IP.
+    """
+    if attempt.get("result") == "blocked":
+        return True
+    return attempt.get("http_status") in (403, 429)
+
+
+def _should_retry_cycle(approve_attempts: list[dict[str, Any]], cycle: int) -> bool:
+    """True ⟺ cycle này có >=1 approve attempt VÀ TẤT CẢ là IP/edge reject
+    (blocked | http 403/429) → re-login + checkout/billing/IP mới có thể giúp.
+
+    Bất kỳ attempt approved/exception/network/http-khác → False (không retry —
+    tránh re-login spam khi lỗi transient). Pure function → unit-test truth table.
+    """
+    this_cycle = [a for a in approve_attempts if a.get("cycle") == cycle]
+    return bool(this_cycle) and all(_is_retryable_reject(a) for a in this_cycle)
+
+
 # ─────────────────────────────────────────────────────────────────────
 # Public entry point
 # ─────────────────────────────────────────────────────────────────────
 
 
-async def run_upi_qr_probe(
+@dataclass
+class _CycleResult:
+    """Kết quả 1 outer-cycle của ``_run_one_cycle``.
+
+    Boundary hoist-vs-reset tường minh: thứ cần tích luỹ cross-cycle (attempts,
+    backend_exception_count, fatal_approve_error) được outer cộng dồn; thứ reset
+    mỗi cycle (amount/qr/token...) trả qua đây, outer chỉ dùng giá trị cycle cuối.
+    """
+
+    login_ok: bool = False
+    login_error: str | None = None
+    # Terminal non-login, non-approve (vd no-free-offer) — KHÔNG retry.
+    early_error: str | None = None
+    final_confirmed: bool = False
+    final_approved: bool = False
+    fatal_approve_error: str | None = None
+    backend_exception_count: int = 0
+    amount: int = 0
+    return_url: str = ""
+    session_id: str = ""
+    qr_path: str | None = None
+    qr_source: str | None = None
+    qr_reason: str | None = None
+    qr_image_url: str | None = None
+    upi_uri: str | None = None
+    qr_expires_at: int | None = None
+    access_token: str | None = None
+    session_data: dict[str, Any] | None = None
+
+
+async def _run_one_cycle(
     *,
+    cycle: int,
     email: str,
     password: str,
     secret: str | None,
     proxy_pool: list[str],
     approve_retries: int,
     qr_out_path: Path,
-    log: LogFn,
-    login_proxy: str | None = None,
-    db_path: str | None = None,  # noqa: ARG001 — proxy pool truyền trực tiếp
-) -> UpiQrResult:
-    """Login + checkout + confirm UPI + approve loop → save QR PNG.
+    login_proxy: str | None,
+    use_cache: bool,
+    masked_email: str,
+    _safe_log: LogFn,
+    confirm_attempts: list[dict[str, Any]],
+    approve_attempts: list[dict[str, Any]],
+    page_refresh_attempts: list[dict[str, Any]],
+) -> _CycleResult:
+    """Chạy trọn 1 outer-cycle: login → checkout → confirm → approve → QR render.
 
-    Args:
-        email/password/secret: ChatGPT credentials. ``secret`` = TOTP secret nếu
-            account có 2FA.
-        proxy_pool: list proxy URL (đã normalize) để xoay vòng. Empty = direct.
-        approve_retries: số lần retry approve (>=1).
-        qr_out_path: PNG file path để lưu QR (sẽ tự tạo parent dir).
-        log: callable(str) — mỗi dòng log gọi callback này.
-
-    Returns:
-        UpiQrResult — luôn trả (kể cả khi fail), KHÔNG raise. Caller check
-        ``result.ok`` để biết success.
+    Reset-mỗi-cycle (token/checkout/qr/amount/login...) = local ở đây; accumulate
+    (3 list attempts) = param dùng chung, append + tag ``cycle``. Trả _CycleResult
+    để outer ``run_upi_qr_probe`` quyết định retry + build UpiQrResult cuối. KHÔNG
+    raise, KHÔNG dựng UpiQrResult — outer làm việc đó.
     """
-    if approve_retries < 1:
-        raise UpiQrError(f"approve_retries phải >= 1, got {approve_retries}")
-
-    started = monotonic()
-    masked_email = _mask_email(email)
-    masked_proxy_pool = [_mask_proxy(p) for p in proxy_pool]
-    # Steps 2-5 dùng login_proxy (concrete URL đã probe — cùng IP login Step1,
-    # F-A). proxy_pool nay là RAW templates (lazy-materialize ở approve/refresh).
+    # Steps 2-5 dùng login_proxy của cycle này (concrete URL đã probe — cùng IP
+    # login Step1, F-A). proxy_pool = RAW templates (lazy-materialize ở approve).
     first_proxy = login_proxy
-    masked_first_proxy = _mask_proxy(first_proxy)
-    masked_login_proxy = _mask_proxy(login_proxy)
-
-    def _safe_log(msg: str) -> None:
-        # Mask email + proxy trước khi log để không leak credential vào job log.
-        safe = msg.replace(email, masked_email)
-        for raw, masked in zip(proxy_pool, masked_proxy_pool):
-            safe = safe.replace(raw, masked)
-        if login_proxy:
-            safe = safe.replace(login_proxy, masked_login_proxy)
-        log(safe)
-
-    _safe_log(_fmt_step("upi", "account", "info",
-                        f"{masked_email}  proxy_pool={len(proxy_pool)}"))
-    _safe_log(_fmt_step("upi", "config", "info", _fmt_kv(
-        ("approve_retries", approve_retries),
-        ("delay", f"{APPROVE_DELAY:g}s"),
-        ("batch", APPROVE_PROXY_BATCH),
-        ("be_consec", APPROVE_BACKEND_EXCEPTION_CONSECUTIVE
-                      if APPROVE_BACKEND_EXCEPTION_CONSECUTIVE > 0 else "off"),
-        ("variants", ",".join(CONFIRM_VARIANTS)),
-    )))
 
     # Lazy import → chỉ khi job thật sự chạy.
     from curl_cffi.requests import AsyncSession
@@ -1095,33 +1126,27 @@ async def run_upi_qr_probe(
 
     if session_data is None:
         _safe_log(_fmt_step("1/6", "login", "fail", last_login_error or "unknown"))
-        return UpiQrResult(
-            ok=False, email=masked_email,
-            # Sanitize: last_login_error = str(SessionError) có thể nhúng proxy URL
-            # (curl error qua login_proxy) → job.error → SSE/UI (F-E).
-            error=_sanitize_proxy(f"login fail: {last_login_error or 'unknown'}"),
-            elapsed_seconds=monotonic() - started,
-            proxy_used=login_proxy,
+        # login_ok=False → outer quyết định: cycle 1 return login-fail, cycle>1 break.
+        # Sanitize ở outer (proxy URL có thể nhúng trong SessionError str).
+        return _CycleResult(
+            login_ok=False,
+            login_error=f"login fail: {last_login_error or 'unknown'}",
         )
 
     access_token = session_data.get("accessToken")
     if not isinstance(access_token, str) or not access_token:
         _safe_log(_fmt_step("1/6", "login", "fail", "không có accessToken trong response"))
-        return UpiQrResult(
-            ok=False, email=masked_email,
-            error="login OK nhưng không có accessToken",
-            elapsed_seconds=monotonic() - started,
-            proxy_used=login_proxy,
+        return _CycleResult(
+            login_ok=False,
+            login_error="login OK nhưng không có accessToken",
         )
     user_email = (session_data.get("user") or {}).get("email") or masked_email
     _safe_log(_fmt_step("1/6", "login", "ok", f"user={user_email}"))
 
     stripe_js_id = str(uuid.uuid4())
-    confirm_attempts: list[dict[str, Any]] = []
-    approve_attempts: list[dict[str, Any]] = []
-    page_refresh_attempts: list[dict[str, Any]] = []
+    # 3 list attempts là PARAM dùng chung (accumulate cross-cycle) — KHÔNG re-init.
     backend_exception_count = 0
-    consecutive_backend_exception = 0
+    consecutive_backend_exception = 0  # reset mỗi cycle (counter throttle, local)
     fatal_approve_error: str | None = None
     amount = 0
     return_url = ""
@@ -1157,12 +1182,12 @@ async def run_upi_qr_probe(
         if PROMO and amount > 0:
             _safe_log(_fmt_step("upi", "no free offer", "fail",
                                 f"amount={amount} (promo bật nhưng > 0)"))
-            return UpiQrResult(
-                ok=False, email=masked_email, amount=amount, return_url=return_url,
-                checkout_session=str(session_id)[:18] + "...",
-                error="no free offer (promo enabled but amount > 0)",
-                elapsed_seconds=monotonic() - started,
-                proxy_used=login_proxy,
+            # Terminal, KHÔNG retry (không phải all-blocked) → early_error.
+            return _CycleResult(
+                login_ok=True,
+                early_error="no free offer (promo enabled but amount > 0)",
+                amount=amount, return_url=return_url, session_id=session_id,
+                access_token=access_token, session_data=session_data,
             )
 
         # Step 4 — elements/sessions.
@@ -1182,7 +1207,7 @@ async def run_upi_qr_probe(
         token_config = None
         try:
             token_config = await _st.extract_config_live(
-                sess, log=_silent, use_cache=True,
+                sess, log=_silent, use_cache=use_cache,
                 fallback_dir=Path(__file__).resolve().parents[1]
                 / "runtime" / "cache" / "stripe_bundles_default",
                 proxies=None,
@@ -1212,6 +1237,7 @@ async def run_upi_qr_probe(
                 token_config=token_config,
                 proxies=_proxy_for_step(first_proxy, from_step=PROXY_FROM_STEP, step=5),
             )
+            attempt["cycle"] = cycle
             confirm_attempts.append(attempt)
             confirm_status = "ok" if attempt.get("ok") else "fail"
             confirm_detail = f"variant={variant}  http={attempt.get('http_status')}"
@@ -1235,6 +1261,7 @@ async def run_upi_qr_probe(
                 log=_silent,
                 proxy_pool=proxy_pool if PROXY_FROM_STEP <= 5 else [],
             )
+            refresh_attempt["cycle"] = cycle
             page_refresh_attempts.append(refresh_attempt)
             _safe_log(_fmt_step(
                 "5c", "page-refresh",
@@ -1297,6 +1324,7 @@ async def run_upi_qr_probe(
                 approve_attempt["variant"] = variant
                 approve_attempt["attempt"] = approve_index
                 approve_attempt["proxy"] = _mask_proxy(approve_proxy)
+                approve_attempt["cycle"] = cycle
                 approve_attempts.append(approve_attempt)
                 _safe_log(_fmt_attempt(
                     idx=approve_index, total=approve_retries,
@@ -1362,6 +1390,7 @@ async def run_upi_qr_probe(
                     log=_silent,
                     proxy_pool=proxy_pool if PROXY_FROM_STEP <= 5 else [],
                 )
+                refresh2["cycle"] = cycle
                 page_refresh_attempts.append(refresh2)
                 _safe_log(_fmt_step(
                     "5c", "page-refresh", "ok" if refresh2.get("ok") else "fail",
@@ -1369,20 +1398,24 @@ async def run_upi_qr_probe(
                 ))
             break  # variant đầu tiên confirm OK → dừng vòng variants.
 
-        # Aggregate matches từ mọi response (kể cả khi approve fail — QR có thể
-        # đã có từ confirm response để user scan thủ công).
+        # Aggregate matches từ response của CYCLE NÀY (kể cả khi approve fail — QR
+        # có thể đã có từ confirm response để user scan thủ công). 3 list attempts
+        # dùng chung cross-cycle → PHẢI filter cycle hiện tại, nếu không cycle 2+
+        # sẽ bắt QR/cs_live của cycle trước (đã chết) trong khi checkout_session/
+        # token cuối là cycle này → QR↔session mismatch.
+        checkout_local = checkout  # cycle-local — đã tính ở Step 2 cycle này
         matches: list[dict[str, Any]] = []
-        matches.extend(_find_matches(checkout, source="chatgpt_checkout"))
+        matches.extend(_find_matches(checkout_local, source="chatgpt_checkout"))
         matches.extend(_find_matches(init_data, source="stripe_init"))
         matches.extend(_find_matches(elements_data, source="stripe_elements"))
         for attempt in confirm_attempts:
-            if attempt.get("data") is not None:
+            if attempt.get("cycle") == cycle and attempt.get("data") is not None:
                 matches.extend(_find_matches(attempt["data"], source=f"confirm:{attempt['variant']}"))
         for attempt in approve_attempts:
-            if attempt.get("data") is not None:
+            if attempt.get("cycle") == cycle and attempt.get("data") is not None:
                 matches.extend(_find_matches(attempt["data"], source=f"approve:{attempt['variant']}"))
         for index, attempt in enumerate(page_refresh_attempts, start=1):
-            if attempt.get("data") is not None:
+            if attempt.get("cycle") == cycle and attempt.get("data") is not None:
                 matches.extend(_find_matches(attempt["data"], source=f"payment_page_refresh:{index}"))
         upi_uri = _find_upi_uri(matches)
         qr_image_url = _find_qr_image_url(matches)
@@ -1424,62 +1457,278 @@ async def run_upi_qr_probe(
         else:
             _safe_log(_fmt_step("qr", "saved", "fail", qr_reason or "unknown"))
 
-    elapsed = monotonic() - started
+    # Trả per-cycle output cho outer. Error-determination + UpiQrResult dựng ở
+    # outer (dùng cycle cuối). access_token/session_data của cycle cuối = đúng
+    # IP/token sau re-login.
+    return _CycleResult(
+        login_ok=True,
+        final_confirmed=final_confirmed,
+        final_approved=final_approved,
+        fatal_approve_error=fatal_approve_error,
+        backend_exception_count=backend_exception_count,
+        amount=amount,
+        return_url=return_url,
+        session_id=session_id,
+        qr_path=qr_path,
+        qr_source=qr_source,
+        qr_reason=qr_reason,
+        qr_image_url=qr_image_url,
+        upi_uri=upi_uri,
+        qr_expires_at=qr_expires_at,
+        access_token=access_token,
+        session_data=session_data,
+    )
 
-    # Determine success: cần CẢ approve approved + qr file rendered.
-    # Ưu tiên error: fatal (consec be_excpt threshold) > confirm fail > approve fail > qr fail.
-    if fatal_approve_error:
+
+async def run_upi_qr_probe(
+    *,
+    email: str,
+    password: str,
+    secret: str | None,
+    proxy_pool: list[str],
+    approve_retries: int,
+    qr_out_path: Path,
+    log: LogFn,
+    login_proxy: str | None = None,
+    max_outer_cycles: int = 1,
+    acquire_login_proxy: Callable[[], Awaitable[tuple[str | None, str | None]]] | None = None,
+    job_timeout: float | None = None,
+    db_path: str | None = None,  # noqa: ARG001 — proxy pool truyền trực tiếp
+) -> UpiQrResult:
+    """Login + checkout + confirm UPI + approve loop → save QR PNG.
+
+    Outer-cycle loop (Approach B): mỗi cycle gọi ``_run_one_cycle`` (re-login +
+    checkout/billing/token mới). Khi cycle vừa rồi **toàn approve result=blocked**
+    (Stripe reject) VÀ còn budget → retry cycle kế với context mới, tối đa
+    ``max_outer_cycles`` (clamp [1,5]). ``max_outer_cycles=1`` = behavior cũ 100%.
+
+    Args:
+        email/password/secret: ChatGPT credentials. ``secret`` = TOTP secret nếu
+            account có 2FA.
+        proxy_pool: list proxy URL (đã normalize) để xoay vòng. Empty = direct.
+        approve_retries: số lần retry approve (>=1).
+        qr_out_path: PNG file path để lưu QR (sẽ tự tạo parent dir).
+        log: callable(str) — mỗi dòng log gọi callback này.
+        max_outer_cycles: số cycle re-login tối đa khi all-blocked (clamp [1,5]).
+        acquire_login_proxy: callback best-effort xoay proxy login cho cycle 2+.
+            None → giữ proxy cũ (vẫn retry với billing+token mới).
+        job_timeout: tổng budget (giây) đã scale ở caller (= base × max_cycles);
+            dùng budget-guard per-cycle, None = không guard.
+
+    Returns:
+        UpiQrResult — luôn trả (kể cả khi fail), KHÔNG raise. Caller check
+        ``result.ok`` để biết success.
+    """
+    if approve_retries < 1:
+        raise UpiQrError(f"approve_retries phải >= 1, got {approve_retries}")
+    # RT C14 — runtime clamp [1,5] (backstop ngoài Pydantic/manager).
+    max_outer_cycles = max(1, min(5, int(max_outer_cycles)))
+
+    started = monotonic()
+    masked_email = _mask_email(email)
+    # Mask table MUTABLE — proxy xoay ở cycle 2+ được register thêm để _safe_log
+    # mask được (RT C2 — chống leak creds proxy cycle mới ra UI log).
+    _proxy_masks: list[tuple[str, str]] = []
+
+    def _register_proxy_mask(url: str | None) -> None:
+        if url and all(raw != url for raw, _ in _proxy_masks):
+            _proxy_masks.append((url, _mask_proxy(url)))
+
+    for _p in proxy_pool:
+        _register_proxy_mask(_p)
+    _register_proxy_mask(login_proxy)
+
+    def _safe_log(msg: str) -> None:
+        # Mask email + mọi proxy đã register trước khi log (không leak credential).
+        safe = msg.replace(email, masked_email)
+        for raw, masked in _proxy_masks:
+            if raw:
+                safe = safe.replace(raw, masked)
+        log(safe)
+
+    _safe_log(_fmt_step("upi", "account", "info",
+                        f"{masked_email}  proxy_pool={len(proxy_pool)}"))
+    _safe_log(_fmt_step("upi", "config", "info", _fmt_kv(
+        ("approve_retries", approve_retries),
+        ("delay", f"{APPROVE_DELAY:g}s"),
+        ("batch", APPROVE_PROXY_BATCH),
+        ("be_consec", APPROVE_BACKEND_EXCEPTION_CONSECUTIVE
+                      if APPROVE_BACKEND_EXCEPTION_CONSECUTIVE > 0 else "off"),
+        ("variants", ",".join(CONFIRM_VARIANTS)),
+        ("max_cycles", max_outer_cycles),
+    )))
+
+    # Accumulate cross-cycle (3 list attempts + counts + sticky fatal).
+    confirm_attempts: list[dict[str, Any]] = []
+    approve_attempts: list[dict[str, Any]] = []
+    page_refresh_attempts: list[dict[str, Any]] = []
+    backend_exception_count = 0
+    fatal_approve_error: str | None = None
+    cycle_used = 1
+    current_login_proxy = login_proxy
+    last: _CycleResult | None = None
+    # Auth artifacts của cycle CUỐI login OK (token export + entitlement replay).
+    # cs_live/QR cycle trước đã chết (RT C9) nhưng access_token = token account,
+    # độc lập cs_live → vẫn export được dù cycle sau login fail. (proxy đi kèm để
+    # giữ đúng IP minted token, RT C3.)
+    last_good_token: str | None = None
+    last_good_session: dict[str, Any] | None = None
+    last_good_proxy: str | None = None
+
+    for cycle in range(1, max_outer_cycles + 1):
+        if cycle > 1:
+            # Budget guard (RT C4 + Validation Q1): job_timeout = base × max_cycles
+            # (scaled ở manager). per_cycle ~ base. Nếu thời gian còn < 1 cycle →
+            # skip để tránh wait_for cancel giữa chừng (mất token export/QR).
+            if job_timeout:
+                per_cycle = job_timeout / max_outer_cycles
+                if (job_timeout - (monotonic() - started)) < per_cycle:
+                    _safe_log(_fmt_step(
+                        f"cycle {cycle}", "retry", "skip",
+                        f"hết time budget ({monotonic() - started:.0f}s/{job_timeout:.0f}s)"))
+                    break
+            # Proxy rotation = BEST-EFFORT (Validation Q3): vẫn retry kể cả khi
+            # không xoay được IP — cycle vẫn đổi billing+token+cs_live mới.
+            if acquire_login_proxy is not None:
+                try:
+                    new_proxy, _ = await acquire_login_proxy()
+                    if new_proxy and new_proxy != current_login_proxy:
+                        current_login_proxy = new_proxy
+                        _register_proxy_mask(current_login_proxy)  # RT C2
+                    else:
+                        _safe_log(_fmt_step(
+                            f"cycle {cycle}", "proxy", "warn",
+                            "proxy mới trùng/empty — retry cùng IP (billing+token mới)"))
+                except Exception as exc:  # noqa: BLE001
+                    _safe_log(_fmt_step(
+                        f"cycle {cycle}", "proxy", "warn",
+                        f"re-acquire fail: {type(exc).__name__} — retry cùng IP"))
+            else:
+                _safe_log(_fmt_step(
+                    f"cycle {cycle}", "proxy", "info",
+                    "login_via_proxy off — retry cùng IP (billing+token mới)"))
+            _safe_log(_fmt_step(
+                f"cycle {cycle}/{max_outer_cycles}", "retry", "start",
+                "all-blocked → re-login + new checkout"))
+            await asyncio.sleep(INTER_CYCLE_COOLDOWN)  # RT C11 — phá burst signature
+
+        # Set SAU budget-guard/cooldown: cycle bị skip (hết budget) KHÔNG bump
+        # count (Phase 6 budget-guard: skip → cycle_count giữ giá trị cycle trước).
+        cycle_used = cycle
+        last = await _run_one_cycle(
+            cycle=cycle,
+            email=email,
+            password=password,
+            secret=secret,
+            proxy_pool=proxy_pool,
+            approve_retries=approve_retries,
+            qr_out_path=qr_out_path,
+            login_proxy=current_login_proxy,
+            use_cache=(cycle == 1),  # cycle>1 force re-extract token-config
+            masked_email=masked_email,
+            _safe_log=_safe_log,
+            confirm_attempts=confirm_attempts,
+            approve_attempts=approve_attempts,
+            page_refresh_attempts=page_refresh_attempts,
+        )
+        backend_exception_count += last.backend_exception_count
+        if last.fatal_approve_error:
+            fatal_approve_error = last.fatal_approve_error
+        if last.login_ok and last.access_token:
+            # Giữ token cycle này cho export (kể cả khi cycle sau login fail).
+            last_good_token = last.access_token
+            last_good_session = last.session_data
+            last_good_proxy = current_login_proxy
+
+        if not last.login_ok:
+            # RT C9: cycle 1 login fail → return login-fail (như cũ). cycle>1
+            # login fail → break, dùng `last` cycle này cho checkout/QR (cs_live
+            # cycle trước đã chết) nhưng export token cycle login-OK gần nhất.
+            if cycle == 1:
+                return UpiQrResult(
+                    ok=False, email=masked_email,
+                    error=_sanitize_proxy(last.login_error or "login fail: unknown"),
+                    elapsed_seconds=monotonic() - started,
+                    cycle_count=cycle, proxy_used=current_login_proxy,
+                )
+            break
+        if last.early_error:
+            break  # terminal non-retryable (no free offer)
+        if last.final_approved or fatal_approve_error:
+            break
+        if not _should_retry_cycle(approve_attempts, cycle):
+            break  # không phải toàn IP/edge-reject → không retry (Phase 1 helper)
+        # else: toàn blocked/403/429 → vòng kế (nếu còn cycle + budget).
+
+    elapsed = monotonic() - started
+    # last luôn != None (cycle 1 luôn chạy); guard defensive.
+    if last is None:  # pragma: no cover — bất khả
+        return UpiQrResult(
+            ok=False, email=masked_email, error="no cycle executed",
+            elapsed_seconds=elapsed, cycle_count=cycle_used,
+            proxy_used=current_login_proxy,
+        )
+
+    # Determine success (dùng cycle cuối CHẠY XONG). Ưu tiên error:
+    # login fail (cycle>1) > early (no-free-offer) > fatal > confirm > approve > qr.
+    if not last.login_ok:
+        # Chỉ tới đây ở cycle>1 login fail (cycle 1 login fail đã early-return).
+        error_msg = last.login_error or "login fail: unknown"
+    elif last.early_error:
+        error_msg = last.early_error
+    elif fatal_approve_error:
         error_msg = fatal_approve_error
-    elif not final_confirmed:
+    elif not last.final_confirmed:
         error_msg = "confirm thất bại với mọi variant"
-    elif not final_approved:
+    elif not last.final_approved:
         error_msg = (
             f"approve không thành công sau {len(approve_attempts)} attempts "
-            f"(retries={approve_retries})"
+            f"(retries={approve_retries}"
+            + (f", cycles={cycle_used}" if cycle_used > 1 else "") + ")"
         )
-    elif not qr_path:
-        error_msg = qr_reason or "no QR generated"
+    elif not last.qr_path:
+        error_msg = last.qr_reason or "no QR generated"
     else:
         error_msg = None
 
     ok = error_msg is None
     _safe_log(_fmt_step(
         "upi", "done", "ok" if ok else "fail",
-        (f"qr={'yes' if qr_path else 'no'}  approved={'yes' if final_approved else 'no'}  "
-         f"total={elapsed:.1f}s") + (f"  error={error_msg}" if error_msg else ""),
+        (f"qr={'yes' if last.qr_path else 'no'}  approved={'yes' if last.final_approved else 'no'}  "
+         f"cycles={cycle_used}  total={elapsed:.1f}s")
+        + (f"  error={error_msg}" if error_msg else ""),
     ))
 
     return UpiQrResult(
         ok=ok,
         email=masked_email,
-        amount=amount,
-        return_url=return_url,
-        checkout_session=str(session_id)[:18] + "..." if session_id else "",
-        qr_path=qr_path,
-        qr_source=qr_source,
-        qr_source_url=qr_image_url,
-        qr_reason=qr_reason,
-        qr_expires_at=qr_expires_at,
-        has_upi_uri=bool(upi_uri),
-        has_qr_image_url=bool(qr_image_url),
+        amount=last.amount,
+        return_url=last.return_url,
+        checkout_session=str(last.session_id)[:18] + "..." if last.session_id else "",
+        qr_path=last.qr_path,
+        qr_source=last.qr_source,
+        qr_source_url=last.qr_image_url,
+        qr_reason=last.qr_reason,
+        qr_expires_at=last.qr_expires_at,
+        has_upi_uri=bool(last.upi_uri),
+        has_qr_image_url=bool(last.qr_image_url),
         confirm_attempts=_summarize_confirm(confirm_attempts),
         approve_attempts=_summarize_approve(approve_attempts),
         page_refresh_attempts=_summarize_refresh(page_refresh_attempts),
         backend_exception_count=backend_exception_count,
-        error=error_msg,
+        error=_sanitize_proxy(error_msg) if error_msg else None,  # RT C2 backstop
         elapsed_seconds=elapsed,
-        # Lưu auth artifacts để caller (UpiJobManager) re-check session sau
-        # khi QR hết hạn. Cookies được get_session_pure_request inject vào
-        # session_data["__cookies"] (httpOnly cookie chatgpt.com). access_token
-        # giữ luôn cho future use (chưa cần ngay vì /api/auth/session dùng
-        # cookies, không Bearer).
-        access_token=access_token,
+        cycle_count=cycle_used,
+        # Auth artifacts của cycle login-OK gần nhất (= cycle cuối khi success;
+        # = cycle trước khi cycle cuối login fail). Token độc lập cs_live nên vẫn
+        # export được; proxy đi kèm = đúng IP minted token (RT C3).
+        access_token=last_good_token,
         session_cookies=(
-            session_data.get("__cookies")
-            if isinstance(session_data, dict)
+            last_good_session.get("__cookies")
+            if isinstance(last_good_session, dict)
             else None
         ),
-        proxy_used=login_proxy,
+        proxy_used=last_good_proxy,
     )
 
 

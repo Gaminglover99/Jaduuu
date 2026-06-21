@@ -71,7 +71,9 @@ def t04_active_proxy_is_login_url() -> int:
     if "login_proxy=login_url" not in MGR_SRC:
         print("[FAIL] t04 manager không pass login_proxy=login_url", flush=True)
         return 1
-    if "proxy_used=login_proxy" not in RUNNER_SRC:
+    # Outer-loop: proxy_used = current_login_proxy (= proxy cycle cuối minted token,
+    # RT C3). Cycle-1/single-cycle thì current_login_proxy == login_proxy.
+    if "proxy_used=current_login_proxy" not in RUNNER_SRC:
         print("[FAIL] t04 result.proxy_used không set", flush=True)
         return 1
     print("[PASS] t04 _active_proxy=login_url=token-export IP (F-A)", flush=True)
@@ -164,9 +166,17 @@ def t08_advance_gate_len() -> int:
     return 0
 
 
+def _run_one_cycle_node():
+    # Login đã extract vào _run_one_cycle (outer-loop refactor).
+    for node in ast.walk(RUNNER_TREE):
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_run_one_cycle":
+            return node
+    return None
+
+
 def t09_no_proxy_none_step1() -> int:
     # F-K: Step1 KHÔNG còn proxy=None literal (đã thành proxy=login_proxy)
-    node = _run_upi_node()
+    node = _run_one_cycle_node()
     # tìm call get_session_pure_request — phải có proxy=login_proxy, không proxy=None
     src_func = ast.get_source_segment(RUNNER_SRC, node)
     if "get_session_pure_request(" not in src_func:

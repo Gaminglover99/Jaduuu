@@ -71,7 +71,7 @@ _EXACT_KEYS: frozenset[str] = frozenset([
     "autoreg.concurrency", "autoreg.poll_interval",
     "autoreg.logs_url", "autoreg.api_key",
     "upi.max_concurrent", "upi.job_timeout", "upi.approve_retries",
-    "upi.notify_enabled",
+    "upi.max_outer_cycles", "upi.notify_enabled",
     "telegram.bot_token", "telegram.chat_id",
     "ui.active_tab", "ui.link_mode",
     "web.auth_token",
@@ -407,6 +407,17 @@ def _validate_type_constraint(key: str, value: Any) -> None:
         if not (1 <= value <= 2000):
             raise RepositoryError(
                 "set", ValueError(f"{key}: must be in [1, 2000], got {value}")
+            )
+        return
+
+    if key == "upi.max_outer_cycles":
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise RepositoryError(
+                "set", TypeError(f"{key}: must be int, got {type(value).__name__}")
+            )
+        if not (1 <= value <= 5):
+            raise RepositoryError(
+                "set", ValueError(f"{key}: must be in [1, 5], got {value}")
             )
         return
 

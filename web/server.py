@@ -145,6 +145,7 @@ async def on_startup():
         "max_concurrent": um.max_concurrent,
         "job_timeout": um.job_timeout,
         "approve_retries": um.approve_retries,
+        "max_outer_cycles": um.max_outer_cycles,
         "jobs": um.list_jobs(),
     }])
 
@@ -1655,6 +1656,7 @@ class SetUpiConfigRequest(BaseModel):
     max_concurrent: int | None = Field(default=None, ge=1, le=50)
     job_timeout: float | None = Field(default=None, ge=60, le=7200)
     approve_retries: int | None = Field(default=None, ge=1, le=2000)
+    max_outer_cycles: int | None = Field(default=None, ge=1, le=5)
     notify_enabled: bool | None = Field(default=None)
 
 
@@ -1670,6 +1672,7 @@ async def list_upi_jobs() -> JSONResponse:
         "max_concurrent": um.max_concurrent,
         "job_timeout": um.job_timeout,
         "approve_retries": um.approve_retries,
+        "max_outer_cycles": um.max_outer_cycles,
         "jobs": um.list_jobs(),
     })
 
@@ -1769,6 +1772,7 @@ async def get_upi_config() -> JSONResponse:
         "max_concurrent": um.max_concurrent,
         "job_timeout": um.job_timeout,
         "approve_retries": um.approve_retries,
+        "max_outer_cycles": um.max_outer_cycles,
         "notify_enabled": get_telegram_notifier().enabled,
     })
 
@@ -1796,6 +1800,12 @@ async def set_upi_config(payload: SetUpiConfigRequest) -> JSONResponse:
             settings_writes["upi.approve_retries"] = payload.approve_retries
         except ValueError as exc:
             raise HTTPException(400, str(exc))
+    if payload.max_outer_cycles is not None:
+        try:
+            um.set_max_outer_cycles(payload.max_outer_cycles)
+            settings_writes["upi.max_outer_cycles"] = payload.max_outer_cycles
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
     if payload.notify_enabled is not None:
         get_telegram_notifier().set_enabled(payload.notify_enabled)
         settings_writes["upi.notify_enabled"] = payload.notify_enabled
@@ -1810,6 +1820,7 @@ async def set_upi_config(payload: SetUpiConfigRequest) -> JSONResponse:
         "max_concurrent": um.max_concurrent,
         "job_timeout": um.job_timeout,
         "approve_retries": um.approve_retries,
+        "max_outer_cycles": um.max_outer_cycles,
         "notify_enabled": get_telegram_notifier().enabled,
     })
 

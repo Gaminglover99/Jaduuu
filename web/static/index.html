@@ -223,6 +223,10 @@
           <span class="input-label">Approve retries</span>
           <input type="number" id="upi-approve-retries" value="500" min="1" max="2000" step="1" />
         </label>
+        <label class="input-group config-field-short" title="Số cycle re-login khi approve loop toàn blocked (1 = không retry)">
+          <span class="input-label">Re-login cycles</span>
+          <input type="number" id="upi-max-outer-cycles" value="2" min="1" max="5" step="1" />
+        </label>
         <label class="input-group config-field-short" title="Timeout cho mỗi job (giây)">
           <span class="input-label">Timeout (s/job)</span>
           <input type="number" id="upi-job-timeout" value="1800" min="60" max="7200" step="60" />

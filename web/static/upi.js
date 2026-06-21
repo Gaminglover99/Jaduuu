@@ -11,6 +11,7 @@
     activeJobId: null,
     maxConcurrent: 1,
     approveRetries: 500,
+    maxOuterCycles: 2,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -21,6 +22,7 @@
     btnClearInput: $('upi-btn-clear-input'),
     comboCount:    $('upi-combo-count'),
     approveRetries:$('upi-approve-retries'),
+    maxOuterCycles:$('upi-max-outer-cycles'),
     jobTimeout:    $('upi-job-timeout'),
     notifyToggle:  $('upi-notify-toggle'),
     jobList:       $('upi-job-list'),
@@ -333,6 +335,10 @@
       const countdownBadge = (j.status === 'success' && j.qr_expires_at)
         ? `<span class="badge upi-countdown-badge" data-exp="${escHtml(String(j.qr_expires_at))}" title="QR hết hạn sau"></span>`
         : '';
+      // Badge re-login cycle — chỉ hiện khi đã retry (cycle_count > 1).
+      const cycleBadge = (j.cycle_count > 1)
+        ? `<span class="badge badge-muted upi-cycle-badge" title="re-login cycles used">↻ ${escHtml(String(j.cycle_count))}/${escHtml(String(state.maxOuterCycles || j.cycle_count))}</span>`
+        : '';
       const planBadge = renderPlanBadge(j);
       const errBadge = (j.status === 'error' && j.error)
         ? `<span class="upi-err-inline" title="${escHtml(j.error)}">${escHtml(j.error.slice(0, 60))}</span>`
@@ -347,6 +353,7 @@
               <span class="job-email-text">${escHtml(j.email)}</span>
               ${amountBadge}
               ${countdownBadge}
+              ${cycleBadge}
               ${planBadge}
               ${errBadge}
             </div>
@@ -613,6 +620,17 @@
     } catch (err) { console.error(err); }
   });
 
+  dom.maxOuterCycles.addEventListener('change', async () => {
+    const val = parseInt(dom.maxOuterCycles.value, 10);
+    if (isNaN(val) || val < 1 || val > 5) return;
+    try {
+      await api('/api/upi/config', {
+        method: 'POST', body: JSON.stringify({ max_outer_cycles: val }),
+      });
+      state.maxOuterCycles = val;
+    } catch (err) { console.error(err); }
+  });
+
   dom.jobTimeout.addEventListener('change', async () => {
     const val = parseInt(dom.jobTimeout.value, 10);
     if (isNaN(val) || val < 60) return;
@@ -654,6 +672,10 @@
     state.maxConcurrent = snap.max_concurrent || state.maxConcurrent;
     state.approveRetries = snap.approve_retries || state.approveRetries;
     if (snap.approve_retries) dom.approveRetries.value = snap.approve_retries;
+    if (snap.max_outer_cycles) {
+      state.maxOuterCycles = snap.max_outer_cycles;
+      dom.maxOuterCycles.value = snap.max_outer_cycles;
+    }
     if (snap.job_timeout) dom.jobTimeout.value = snap.job_timeout;
 
     // Revoke blob cho job không còn trong snapshot (cleanup khi server clear).
@@ -749,6 +771,10 @@
 
   api('/api/upi/config').then((cfg) => {
     if (cfg.approve_retries) dom.approveRetries.value = cfg.approve_retries;
+    if (cfg.max_outer_cycles) {
+      dom.maxOuterCycles.value = cfg.max_outer_cycles;
+      state.maxOuterCycles = cfg.max_outer_cycles;
+    }
     if (cfg.job_timeout) dom.jobTimeout.value = cfg.job_timeout;
     state.approveRetries = cfg.approve_retries;
     dom.notifyToggle.checked = !!cfg.notify_enabled;
