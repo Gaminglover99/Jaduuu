@@ -1,14 +1,11 @@
-"""Telegram notifier — gửi QR UPI + thông tin account qua Telegram Bot API.
+"""Telegram notifier — route QR UPI và combo account vào hai group Telegram.
 
 Single source of truth cho config là Settings Store (`telegram.bot_token`,
-`telegram.chat_id`, `upi.notify_enabled`). Notifier hydrate qua `apply_settings`
-lúc startup và cập nhật live qua setters (write-through ở endpoint).
+`telegram.chat_id`, `telegram.admin_chat_id`, `upi.notify_enabled`). Notifier
+hydrate qua `apply_settings` lúc startup và cập nhật live qua setters.
 
-Flow khi 1 job UPI success + có QR:
-    1. sendPhoto (PNG) / sendDocument (SVG) — caption gồm amount + thời điểm
-       hết hạn theo giờ VN (Asia/Ho_Chi_Minh) và Ấn Độ (Asia/Kolkata).
-    2. sendMessage reply vào tin trên — nội dung `email|password|secret` để
-       dạng spoiler (tap mới hiện) tránh lộ khi lướt nhanh.
+Worker group nhận QR + caption và reply kết quả Plus-check. Admin group chỉ
+nhận combo sau khi account được xác nhận lên Plus.
 
 Dùng curl_cffi.AsyncSession (đồng nhất với phần còn lại của repo). Fail-fast,
 không nuốt lỗi: trả dict kết quả + raise TelegramNotifyError khi gửi fail để
@@ -19,15 +16,23 @@ from __future__ import annotations
 import html
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from zoneinfo import ZoneInfo
 
 LogFn = Callable[[str], None]
+WorkerOutcome = Literal["plus", "expired", "error"]
 
 _API_BASE = "https://api.telegram.org/bot{token}/{method}"
 _TZ_VN = ZoneInfo("Asia/Ho_Chi_Minh")
 _TZ_IN = ZoneInfo("Asia/Kolkata")
 _TIME_FMT = "%H:%M:%S %d/%m/%Y"
+# Reply trạng thái Plus-check — song ngữ EN / VI (dòng 1 English, dòng 2 tiếng Việt).
+_WORKER_OUTCOME_TEXT: dict[WorkerOutcome, str] = {
+    "plus": "✅ Plus active\n✅ Đã lên Plus",
+    "expired": "⌛ Expired / not on Plus\n⌛ Hết hạn / chưa lên Plus",
+    "error": "⚠️ Check failed (token/proxy/network)\n⚠️ Không kiểm tra được (token/proxy/mạng)",
+}
+_UNSET = object()
 
 # Format đồng nhất với upi_runner: "[tg]   label[16ch] icon  detail"
 _TG_LABEL_WIDTH = 16
@@ -38,6 +43,13 @@ def _tg_line(label: str, icon: str, detail: str = "") -> str:
     if detail:
         line += f"  {detail}"
     return line
+
+
+def _clean_config_value(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value or None
 
 
 class TelegramNotifyError(Exception):
@@ -93,6 +105,7 @@ class TelegramNotifier:
         self._enabled: bool = False
         self._bot_token: str | None = None
         self._chat_id: str | None = None
+        self._admin_chat_id: str | None = None
 
     # ── Config ──────────────────────────────────────────────────────────
     def apply_settings(self, settings: dict[str, Any]) -> None:
@@ -100,18 +113,34 @@ class TelegramNotifier:
         if "upi.notify_enabled" in settings:
             self._enabled = bool(settings["upi.notify_enabled"])
         if "telegram.bot_token" in settings:
-            token = settings["telegram.bot_token"]
-            self._bot_token = token.strip() if isinstance(token, str) and token.strip() else None
+            self._bot_token = _clean_config_value(settings["telegram.bot_token"])
         if "telegram.chat_id" in settings:
-            chat = settings["telegram.chat_id"]
-            self._chat_id = chat.strip() if isinstance(chat, str) and chat.strip() else None
+            self._chat_id = _clean_config_value(settings["telegram.chat_id"])
+        if "telegram.admin_chat_id" in settings:
+            self._admin_chat_id = _clean_config_value(
+                settings["telegram.admin_chat_id"]
+            )
+        self._ensure_distinct_chats()
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = bool(enabled)
 
-    def set_credentials(self, bot_token: str | None, chat_id: str | None) -> None:
-        self._bot_token = bot_token.strip() if isinstance(bot_token, str) and bot_token.strip() else None
-        self._chat_id = chat_id.strip() if isinstance(chat_id, str) and chat_id.strip() else None
+    def set_credentials(
+        self,
+        bot_token: str | None,
+        chat_id: str | None,
+        admin_chat_id: object = _UNSET,
+    ) -> None:
+        self._bot_token = _clean_config_value(bot_token)
+        self._chat_id = _clean_config_value(chat_id)
+        if admin_chat_id is not _UNSET:
+            self._admin_chat_id = _clean_config_value(admin_chat_id)
+        self._ensure_distinct_chats()
+
+    def _ensure_distinct_chats(self) -> None:
+        """Fail-safe: never route admin combo to the worker group."""
+        if self._chat_id and self._admin_chat_id and self._chat_id == self._admin_chat_id:
+            self._admin_chat_id = None
 
     @property
     def enabled(self) -> bool:
@@ -128,6 +157,10 @@ class TelegramNotifier:
     @property
     def chat_id(self) -> str | None:
         return self._chat_id
+
+    @property
+    def admin_chat_id(self) -> str | None:
+        return self._admin_chat_id
 
     # ── Telegram API ────────────────────────────────────────────────────
     async def _call(self, sess: Any, method: str, *, data: dict[str, Any],
@@ -159,21 +192,26 @@ class TelegramNotifier:
             )
         return payload
 
+    async def _send_message(self, data: dict[str, Any]) -> dict[str, Any]:
+        from curl_cffi.requests import AsyncSession
+
+        async with AsyncSession() as sess:
+            return await self._call(sess, "sendMessage", data=data)
+
     async def send_test(self, *, log: LogFn | None = None) -> dict[str, Any]:
         """Gửi 1 tin test để verify token + chat_id."""
         if not self.configured:
             raise TelegramNotifyError("bot_token/chat_id chưa cấu hình")
-        from curl_cffi.requests import AsyncSession
 
         text = (
             "✅ <b>gpt_signup_hybrid</b> — Telegram đã kết nối.\n"
             f"<i>{datetime.now(_TZ_VN).strftime(_TIME_FMT)} (VN)</i>"
         )
-        async with AsyncSession() as sess:
-            payload = await self._call(
-                sess, "sendMessage",
-                data={"chat_id": self._chat_id, "text": text, "parse_mode": "HTML"},
-            )
+        payload = await self._send_message({
+            "chat_id": self._chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+        })
         if log:
             log(_tg_line("test", "✓", "sendMessage OK"))
         return payload
@@ -182,19 +220,14 @@ class TelegramNotifier:
         self,
         *,
         email: str,
-        password: str,
-        secret: str | None,
-        amount: int,
         qr_path: str | None,
         qr_expires_at: int | None,
-        checkout_session: str | None = None,
-        return_url: str | None = None,
         log: LogFn | None = None,
-    ) -> bool:
-        """Gửi QR + caption hết hạn, rồi reply combo dạng spoiler.
+    ) -> int | None:
+        """Gửi QR + caption vào worker group và trả Telegram message_id.
 
         Returns:
-            True nếu đã gửi; False nếu skip (tắt toggle / chưa cấu hình / không có QR).
+            message_id nếu đã gửi; None nếu skip.
         Raises:
             TelegramNotifyError nếu gửi thất bại.
         """
@@ -203,31 +236,25 @@ class TelegramNotifier:
                 log(msg)
 
         if not self._enabled:
-            return False
+            return None
         if not self.configured:
             _log(_tg_line("skip", "—", "chưa cấu hình bot_token/chat_id"))
-            return False
+            return None
         if not qr_path:
             _log(_tg_line("skip", "—", "job không có QR file"))
-            return False
+            return None
         path = Path(qr_path)
         if not path.exists():
             _log(_tg_line("skip", "—", f"QR file không tồn tại: {path.name}"))
-            return False
+            return None
 
         is_svg = path.suffix.lower() == ".svg"
-        # Caption gọn: tiêu đề + email masked + 2 dòng hết hạn (VN/IN). Bỏ
-        # amount/checkout — combo đầy đủ ở tin reply (code block tap-to-copy).
+        # Worker chỉ cần email masked và thời gian hết hạn; không gửi combo.
         caption = "\n".join([
             "🟢 <b>UPI QR — ChatGPT Plus (IN)</b>",
             f"Email: {html.escape(_mask_email(email))}",
             _fmt_expiry(qr_expires_at),
         ])
-
-        combo = f"{email}|{password}|{secret or ''}"
-        # Vừa spoiler vừa code: ẩn sau lớp spoiler, tap mở ra là code block
-        # với nút Copy (monospace). Telegram cho phép lồng <tg-spoiler> + <pre>.
-        reply_text = f"<tg-spoiler><pre>{html.escape(combo)}</pre></tg-spoiler>"
 
         from curl_cffi import CurlMime
         from curl_cffi.requests import AsyncSession
@@ -255,20 +282,58 @@ class TelegramNotifier:
                 media_payload = await self._call(sess, method, data={}, multipart=mp)
             finally:
                 mp.close()
-            message_id = (
-                media_payload.get("result", {}).get("message_id")
-                if isinstance(media_payload.get("result"), dict) else None
-            )
-            reply_data: dict[str, Any] = {
-                "chat_id": self._chat_id,
-                "text": reply_text,
-                "parse_mode": "HTML",
-            }
-            if message_id is not None:
-                reply_data["reply_to_message_id"] = message_id
-            await self._call(sess, "sendMessage", data=reply_data)
+            result = media_payload.get("result")
+            message_id = result.get("message_id") if isinstance(result, dict) else None
 
-        _log(_tg_line("sent", "✓", "QR + combo (spoiler+code)"))
+        _log(_tg_line("sent", "✓", f"QR worker message_id={message_id}"))
+        return message_id if isinstance(message_id, int) else None
+
+    async def tag_worker_qr(
+        self,
+        message_id: int | None,
+        outcome: WorkerOutcome,
+        *,
+        log: LogFn | None = None,
+    ) -> bool:
+        """Reply trạng thái Plus-check vào đúng QR message của worker."""
+        if not self.configured or message_id is None:
+            if log:
+                log(_tg_line("tag skip", "—", "worker chưa cấu hình/message_id trống"))
+            return False
+        if outcome not in _WORKER_OUTCOME_TEXT:
+            raise ValueError(f"outcome không hợp lệ: {outcome}")
+
+        await self._send_message({
+            "chat_id": self._chat_id,
+            "text": _WORKER_OUTCOME_TEXT[outcome],
+            "reply_to_message_id": message_id,
+        })
+        if log:
+            log(_tg_line("tag worker", "✓", outcome))
+        return True
+
+    async def notify_admin_combo(
+        self,
+        email: str,
+        password: str,
+        secret: str | None,
+        *,
+        log: LogFn | None = None,
+    ) -> bool:
+        """Gửi combo plain preformatted vào admin group sau khi xác nhận Plus."""
+        if not self._bot_token or not self._admin_chat_id:
+            if log:
+                log(_tg_line("admin skip", "—", "admin_chat_id chưa cấu hình"))
+            return False
+        combo = html.escape(f"{email}|{password}|{secret or ''}")
+
+        await self._send_message({
+            "chat_id": self._admin_chat_id,
+            "text": f"<pre>{combo}</pre>",
+            "parse_mode": "HTML",
+        })
+        if log:
+            log(_tg_line("admin combo", "✓", "sendMessage OK"))
         return True
 
 
