@@ -3915,6 +3915,10 @@ _DEFAULT_UPI_APPROVE_RETRIES = 500
 # 1 = behavior cũ (không retry). Clamp [1,5] (validate 4 lớp: Pydantic + setter
 # + DB type-validator + runtime clamp ở runner).
 _DEFAULT_UPI_MAX_OUTER_CYCLES = 2
+_DEFAULT_UPI_PLUS_CHECK_DELAY = 60
+_PLUS_CHECK_MAX_SLEEP = 7200
+_PLUS_CHECK_TIMEOUT = 50
+_PlusCheckOutcome = Literal["plus", "expired", "error"]
 
 
 @dataclass
@@ -3955,6 +3959,7 @@ class UpiJob:
     # Raw pool line (mark_dead key, F-J) + knob cache (load 1 lần/job, F-H).
     _active_proxy_line: str | None = field(default=None, repr=False)
     _proxy_knobs: dict | None = field(default=None, repr=False)
+    _tg_worker_msg_id: int | None = field(default=None, repr=False)
     # Cache kết quả check-session gần nhất để frontend không phải re-fetch khi
     # user mở lại UI / re-render. None = chưa check bao giờ.
     plan_check: dict[str, Any] | None = None
@@ -4013,7 +4018,9 @@ class UpiJobManager:
         self._job_timeout = _DEFAULT_UPI_JOB_TIMEOUT
         self._approve_retries = _DEFAULT_UPI_APPROVE_RETRIES
         self._max_outer_cycles = _DEFAULT_UPI_MAX_OUTER_CYCLES
+        self._plus_check_delay = _DEFAULT_UPI_PLUS_CHECK_DELAY
         self._tasks: dict[str, asyncio.Task] = {}
+        self._plus_check_tasks: dict[str, asyncio.Task] = {}
         self._job_queue: asyncio.Queue[str] = asyncio.Queue()
         self._workers: list[asyncio.Task] = []
         self._worker_started = False
@@ -4057,6 +4064,15 @@ class UpiJobManager:
             raise ValueError("max_outer_cycles phải trong [1, 5]")
         self._max_outer_cycles = n
 
+    @property
+    def plus_check_delay(self) -> int:
+        return self._plus_check_delay
+
+    def set_plus_check_delay(self, seconds: int) -> None:
+        if seconds < 0 or seconds > 3600:
+            raise ValueError("plus_check_delay phải trong [0, 3600]")
+        self._plus_check_delay = int(seconds)
+
     def apply_settings(self, settings: dict) -> None:
         """Hydrate fields từ settings dict (startup boot)."""
         _hydrate_proxy_pool_from_settings(settings)
@@ -4076,6 +4092,10 @@ class UpiJobManager:
             val = int(settings["upi.max_outer_cycles"])
             if 1 <= val <= 5:
                 self._max_outer_cycles = val
+        if "upi.plus_check_delay" in settings:
+            val = int(settings["upi.plus_check_delay"])
+            if 0 <= val <= 3600:
+                self._plus_check_delay = val
 
     # ── SSE broadcast ───────────────────────────────────────────────────
     def _broadcast(self, event: dict[str, Any]) -> None:
@@ -4200,7 +4220,17 @@ class UpiJobManager:
         path = Path(job.qr_path)
         return path if path.exists() else None
 
+    def _cancel_plus_check(self, job_id: str) -> None:
+        task = self._plus_check_tasks.pop(job_id, None)
+        if task and not task.done():
+            task.cancel()
+
+    def _cancel_all_plus_checks(self) -> None:
+        for job_id in list(self._plus_check_tasks):
+            self._cancel_plus_check(job_id)
+
     async def stop_all(self) -> int:
+        self._cancel_all_plus_checks()
         while not self._job_queue.empty():
             try:
                 self._job_queue.get_nowait()
@@ -4220,6 +4250,7 @@ class UpiJobManager:
 
     def shutdown(self) -> None:
         self._shutting_down = True
+        self._cancel_all_plus_checks()
         for w in self._workers:
             if not w.done():
                 w.cancel()
@@ -4230,6 +4261,7 @@ class UpiJobManager:
         for jid in list(self.order):
             job = self.jobs.get(jid)
             if job and job.status in ("success", "error"):
+                self._cancel_plus_check(jid)
                 # Cleanup QR file để không tích tụ.
                 if job.qr_path:
                     try:
@@ -4248,6 +4280,7 @@ class UpiJobManager:
         job = self.jobs.get(job_id)
         if job is None:
             return False
+        self._cancel_plus_check(job_id)
         task = self._tasks.get(job_id)
         if task and not task.done():
             task.cancel()
@@ -4278,6 +4311,7 @@ class UpiJobManager:
             ok: bool
             plan: str | None     (e.g. "plus", "free", "team")
             is_plus: bool        (live: strict Plus-only; fallback: plan chứa "plus")
+            source: str | None   ("live" | "session_fallback")
             expires: str | None  (ISO timestamp từ session.expires)
             checked_at: int      (unix seconds)
             error: str | None    (chỉ khi ok=False)
@@ -4292,6 +4326,7 @@ class UpiJobManager:
                 "ok": False,
                 "plan": None,
                 "is_plus": False,
+                "source": None,
                 "expires": None,
                 "checked_at": int(time.time()),
                 "error": "job không tồn tại",
@@ -4302,6 +4337,7 @@ class UpiJobManager:
                 "ok": False,
                 "plan": None,
                 "is_plus": False,
+                "source": None,
                 "expires": None,
                 "checked_at": int(time.time()),
                 "error": "không có session cookies (job chưa login thành công hoặc server đã restart)",
@@ -4328,6 +4364,7 @@ class UpiJobManager:
                 "ok": False,
                 "plan": None,
                 "is_plus": False,
+                "source": None,
                 "expires": None,
                 "checked_at": int(time.time()),
                 "error": f"session error: {exc}",
@@ -4341,6 +4378,7 @@ class UpiJobManager:
                 "ok": False,
                 "plan": None,
                 "is_plus": False,
+                "source": None,
                 "expires": None,
                 "checked_at": int(time.time()),
                 "error": f"unexpected: {exc}",
@@ -4362,12 +4400,14 @@ class UpiJobManager:
             )
             plan = ent.get("plan")
             is_plus = bool(ent.get("is_plus"))
+            source = "live"
         except SessionError as exc:
             # Live fail → fallback đọc plan từ session cache (kém tươi nhưng còn
             # tốt hơn không có gì). exc đã scrub token + chỉ kèm status code.
             self._job_log(job, f"[check-plan] entitlement live fail, fallback session: {exc}")
             plan = _extract_plan_from_session(data)
             is_plus = bool(plan and "plus" in plan.lower())
+            source = "session_fallback"
 
         # `expires` giữ nguồn session-expiry như cũ — KHÔNG đổi sang subscription
         # expires_at để field không mang 2 nghĩa (frontend countdown đọc
@@ -4378,6 +4418,7 @@ class UpiJobManager:
             "ok": True,
             "plan": plan,
             "is_plus": is_plus,
+            "source": source,
             "expires": expires_str,
             "checked_at": int(time.time()),
             "error": None,
@@ -4391,6 +4432,7 @@ class UpiJobManager:
         job = self.jobs.get(job_id)
         if job is None:
             return False
+        self._cancel_plus_check(job_id)
         task = self._tasks.get(job_id)
         if task and not task.done():
             task.cancel()
@@ -4421,6 +4463,7 @@ class UpiJobManager:
         # cho run mới (sẽ lấy lại từ login mới).
         job._access_token = None
         job._session_cookies = None
+        job._tg_worker_msg_id = None
         job.plan_check = None
         retry_line = f"[{datetime.now():%H:%M:%S}] -- retry --"
         job.log_lines.append(retry_line)
@@ -4431,8 +4474,148 @@ class UpiJobManager:
         return True
 
     # ── Telegram notify ─────────────────────────────────────────────────
+    def _schedule_plus_check(self, job: UpiJob) -> None:
+        """Schedule one-shot entitlement check cho QR vừa gửi."""
+        if self._shutting_down or job._tg_worker_msg_id is None:
+            return
+        self._cancel_plus_check(job.id)
+        now = time.time()
+        expires_at = job.qr_expires_at
+        anchor = (
+            float(expires_at)
+            if isinstance(expires_at, (int, float)) and now <= expires_at <= now + 86400
+            else now
+        )
+        delay = min(
+            max(0.0, anchor + self._plus_check_delay - now),
+            float(_PLUS_CHECK_MAX_SLEEP),
+        )
+        task = asyncio.create_task(
+            self._run_plus_check(
+                job.id,
+                job._tg_worker_msg_id,
+                job.email,
+                job.password,
+                job.secret,
+                delay,
+            )
+        )
+        self._plus_check_tasks[job.id] = task
+
+        def _discard(done_task: asyncio.Task) -> None:
+            if self._plus_check_tasks.get(job.id) is done_task:
+                self._plus_check_tasks.pop(job.id, None)
+
+        task.add_done_callback(_discard)
+
+    async def _check_plus_outcome(
+        self,
+        job_id: str,
+        job: UpiJob,
+    ) -> _PlusCheckOutcome:
+        try:
+            result = await asyncio.wait_for(
+                self.check_plan(job_id),
+                timeout=_PLUS_CHECK_TIMEOUT,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._job_log(
+                job,
+                f"[tg]   plus check      ✗  {type(exc).__name__}: {exc}",
+            )
+            return "error"
+        if not result.get("ok"):
+            return "error"
+        if result.get("source") != "live":
+            self._job_log(
+                job,
+                f"[tg]   plus check      ⚠  source={result.get('source')} not live",
+            )
+            return "error"
+        return "plus" if result.get("is_plus") else "expired"
+
+    async def _retry_plus_check(
+        self,
+        job_id: str,
+        job: UpiJob,
+    ) -> _PlusCheckOutcome:
+        try:
+            knobs = job._proxy_knobs or _current_proxy_knobs()
+            new_url, new_line = await _resolve_job_proxy(
+                lambda msg: self._job_log(job, msg),
+                knobs=knobs,
+            )
+            job._active_proxy = new_url
+            job._active_proxy_line = new_line
+        except Exception as exc:  # noqa: BLE001
+            self._job_log(
+                job,
+                f"[tg]   plus retry      ✗  {type(exc).__name__}: {exc}",
+            )
+            return "error"
+        return await self._check_plus_outcome(job_id, job)
+
+    async def _run_plus_check(
+        self,
+        job_id: str,
+        message_id: int,
+        email: str,
+        password: str,
+        secret: str | None,
+        delay: float,
+    ) -> None:
+        """Run delayed check, tag worker và gửi combo admin khi đã Plus."""
+        job: UpiJob | None = None
+        try:
+            await asyncio.sleep(delay)
+            job = self.jobs.get(job_id)
+            if job is None:
+                return
+
+            outcome = await self._check_plus_outcome(job_id, job)
+            if outcome == "error":
+                outcome = await self._retry_plus_check(job_id, job)
+
+            if self.jobs.get(job_id) is not job:
+                return
+
+            from .telegram_notifier import get_telegram_notifier
+
+            notifier = get_telegram_notifier()
+            log = lambda msg: self._job_log(job, msg)
+            try:
+                await notifier.tag_worker_qr(message_id, outcome, log=log)
+            except Exception as exc:  # noqa: BLE001
+                self._job_log(
+                    job,
+                    f"[tg]   tag worker      ✗  {type(exc).__name__}: {exc}",
+                )
+            if outcome == "plus":
+                if self.jobs.get(job_id) is not job:
+                    return
+                try:
+                    await notifier.notify_admin_combo(
+                        email,
+                        password,
+                        secret,
+                        log=log,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._job_log(
+                        job,
+                        f"[tg]   admin combo     ✗  {type(exc).__name__}: {exc}",
+                    )
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            if job is not None and self.jobs.get(job_id) is job:
+                self._job_log(
+                    job,
+                    f"[tg]   plus task       ✗  {type(exc).__name__}: {exc}",
+                )
+
     async def _notify_telegram(self, job: UpiJob) -> None:
-        """Gửi QR + combo qua Telegram (best-effort). Không raise ra ngoài.
+        """Gửi QR worker + schedule Plus-check (best-effort). Không raise ra ngoài.
 
         Log mọi nhánh skip/fail vào job log để dễ debug khi user "không thấy
         tin về" — tránh silent fallback.
@@ -4447,18 +4630,15 @@ class UpiJobManager:
             self._job_log(job, "[tg]   skip            —  bot_token/chat_id chưa cấu hình (Settings → Telegram)")
             return
         try:
-            sent = await notifier.notify_upi_qr(
+            message_id = await notifier.notify_upi_qr(
                 email=job.email,
-                password=job.password,
-                secret=job.secret,
-                amount=job.amount,
                 qr_path=job.qr_path,
                 qr_expires_at=job.qr_expires_at,
-                checkout_session=job.checkout_session,
-                return_url=job.return_url,
                 log=lambda msg: self._job_log(job, msg),
             )
-            if sent:
+            job._tg_worker_msg_id = message_id
+            if message_id is not None:
+                self._schedule_plus_check(job)
                 self._broadcast_job(job)
         except TelegramNotifyError as exc:
             self._job_log(job, f"[tg]   send            ✗  {exc}")
@@ -4586,9 +4766,9 @@ class UpiJobManager:
             job.finished_at = time.time()
             self._broadcast_job(job)
 
-            # Telegram notify (best-effort) — chỉ khi success + có QR. Không
-            # break job nếu gửi fail; log vào job để user thấy.
-            if result.ok and job.qr_path:
+            # Telegram notify (best-effort) — mọi job có QR, kể cả approve báo
+            # fail nhưng account có thể đã thực sự lên Plus.
+            if job.qr_path:
                 await self._notify_telegram(job)
 
         except asyncio.TimeoutError:
