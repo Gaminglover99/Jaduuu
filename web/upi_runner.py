@@ -50,8 +50,8 @@ PROMO: bool = True
 PROXY_FROM_STEP: int = 3
 DO_CONFIRM: bool = True
 DO_APPROVE: bool = True
-APPROVE_DELAY: float = 3.0
-APPROVE_PROXY_BATCH: int = 3
+APPROVE_DELAY: float = 2.0
+APPROVE_PROXY_BATCH: int = 2
 # Số lần `result=exception http=200` LIÊN TIẾP để fatal-break approve loop.
 # Default = 0 → DISABLED: backend_exception KHÔNG bao giờ làm dừng sớm; loop
 # chỉ dừng khi `approved=True` hoặc hết `approve_retries` user cấu hình.
@@ -967,26 +967,60 @@ def _is_backend_exception(attempt: dict[str, Any]) -> bool:
     return attempt.get("http_status") == 200 and attempt.get("result") == "exception"
 
 
+# Token (substring, lowercase) nhận diện lỗi transport/proxy mà curl ném exception
+# (→ http_status=None) và SID/IP mới có thể fix: SSL/proxy/connection/timeout/dns.
+# KHÔNG match code-bug (KeyError/ValueError…) hay HTTP/redirect error → tránh
+# re-login spam cho lỗi không phải IP.
+_CONNECTION_ERROR_TOKENS: tuple[str, ...] = (
+    "ssl", "proxy", "conn", "timeout", "curl", "dns", "resolve", "network", "tunnel",
+)
+
+
+def _is_connection_error(error_type: str | None) -> bool:
+    """True ⟺ ``error_type`` là lỗi transport/proxy (SID/IP chết) — rotate SID +
+    re-login + IP mới có thể fix. Loại trừ code-bug & HTTP-level error."""
+    if not error_type:
+        return False
+    lowered = error_type.lower()
+    return any(token in lowered for token in _CONNECTION_ERROR_TOKENS)
+
+
+def _advance_batch(proxy_virtual_attempt: int) -> int:
+    """Jump tới đầu batch kế → attempt sau materialize SID/IP MỚI (rotate IP),
+    không đốt retry trên 1 SID chết. No-op nếu đã ở cuối batch."""
+    current_batch = (proxy_virtual_attempt - 1) // APPROVE_PROXY_BATCH
+    position_in_batch = proxy_virtual_attempt - current_batch * APPROVE_PROXY_BATCH
+    if position_in_batch < APPROVE_PROXY_BATCH:
+        return (current_batch + 1) * APPROVE_PROXY_BATCH
+    return proxy_virtual_attempt
+
+
 def _is_retryable_reject(attempt: dict[str, Any]) -> bool:
-    """Attempt thuộc loại 'IP/edge/risk reject' mà re-login + IP mới có thể fix.
+    """Attempt thuộc loại 'IP/edge/proxy reject' mà re-login/SID + IP mới có thể fix.
 
     = Stripe ``result=="blocked"`` (risk reject) HOẶC ``http_status in (403, 429)``
-    (Cloudflare/edge chặn IP/rate-limit). KHÔNG gồm:
-      - exception/network (``http_status is None``) — transient, re-login spam → lockout;
+    (Cloudflare/edge chặn IP/rate-limit) HOẶC transport/proxy error (``http_status
+    is None`` + ``error_type`` SSL/proxy/connection/timeout — SID/IP chết). KHÔNG gồm:
       - backend ``result=="exception"`` (http 200) — server hiccup, không phải IP;
-      - approved / http khác (500…) — không phải tín hiệu đổi IP.
+      - exception code-bug (KeyError…) / http khác (500…) — không phải tín hiệu đổi IP;
+      - approved.
     """
     if attempt.get("result") == "blocked":
         return True
-    return attempt.get("http_status") in (403, 429)
+    if attempt.get("http_status") in (403, 429):
+        return True
+    if attempt.get("http_status") is None and _is_connection_error(attempt.get("error_type")):
+        return True
+    return False
 
 
 def _should_retry_cycle(approve_attempts: list[dict[str, Any]], cycle: int) -> bool:
-    """True ⟺ cycle này có >=1 approve attempt VÀ TẤT CẢ là IP/edge reject
-    (blocked | http 403/429) → re-login + checkout/billing/IP mới có thể giúp.
+    """True ⟺ cycle này có >=1 approve attempt VÀ TẤT CẢ là IP/edge/proxy reject
+    (blocked | http 403/429 | transport SSL/proxy/connection) → re-login +
+    checkout/billing/IP mới có thể giúp.
 
-    Bất kỳ attempt approved/exception/network/http-khác → False (không retry —
-    tránh re-login spam khi lỗi transient). Pure function → unit-test truth table.
+    Bất kỳ attempt approved/backend-exception/code-bug/http-khác → False (không
+    retry — tránh re-login spam khi lỗi không phải IP). Pure function → truth table.
     """
     this_cycle = [a for a in approve_attempts if a.get("cycle") == cycle]
     return bool(this_cycle) and all(_is_retryable_reject(a) for a in this_cycle)
@@ -1286,6 +1320,14 @@ async def _run_one_cycle(
                 and APPROVE_PROXY_BATCH > 1
                 and len(proxy_pool) > 1
             )
+            # SID rotation cho lỗi transport/proxy (SSLError…): KHÔNG cần pool>1 vì
+            # jump batch kế luôn materialize SID/IP mới từ cùng template {SID} —
+            # đủ để né 1 SID/IP chết dù chỉ có 1 proxy.
+            _sid_rotate_enabled = (
+                PROXY_FROM_STEP <= 6
+                and APPROVE_PROXY_BATCH > 1
+                and bool(proxy_pool)
+            )
             # Cache materialized URL theo batch-index (F-O): sticky SID/IP trong 1
             # batch, SID/IP tươi sang batch mới. Key = batch_idx (KHÔNG position==0
             # → survive khi proxy_virtual_attempt jump non-monotonic ở advance).
@@ -1357,10 +1399,15 @@ async def _run_one_cycle(
                     # sau += 1 sẽ trỏ vào proxy mới. Giúp tránh đốt threshold
                     # cho 1 proxy đang bị Stripe throttle.
                     if _proxy_advance_enabled:
-                        current_batch = (proxy_virtual_attempt - 1) // APPROVE_PROXY_BATCH
-                        position_in_batch = proxy_virtual_attempt - current_batch * APPROVE_PROXY_BATCH
-                        if position_in_batch < APPROVE_PROXY_BATCH:
-                            proxy_virtual_attempt = (current_batch + 1) * APPROVE_PROXY_BATCH
+                        proxy_virtual_attempt = _advance_batch(proxy_virtual_attempt)
+                elif _is_connection_error(approve_attempt.get("error_type")):
+                    # SSL/proxy/connection fail = SID/IP chết → rotate SID NGAY
+                    # (jump batch kế) để retry sau dùng IP mới thay vì đốt hết
+                    # retry trên 1 SID chết. Reset chuỗi backend_exception (lỗi
+                    # transport, không phải server hiccup).
+                    if _sid_rotate_enabled:
+                        proxy_virtual_attempt = _advance_batch(proxy_virtual_attempt)
+                    consecutive_backend_exception = 0
                 else:
                     # Reset chuỗi consecutive khi gặp result không-exception
                     # (server không stuck) — log gọn 1 dòng nếu reset thật sự xảy ra.
