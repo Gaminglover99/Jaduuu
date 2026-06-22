@@ -4,6 +4,8 @@
   'use strict';
 
   const LS_INPUT_UPI = 'gpt_reg.input.upi';
+  const PLUS_CHECK_DELAY_MAX = 3600;
+  const PLUS_CHECK_DELAY_ERROR = 'Plus-check delay phải là số nguyên từ 0 đến 3600 giây.';
 
   const state = {
     jobs: new Map(),
@@ -12,6 +14,7 @@
     maxConcurrent: 1,
     approveRetries: 500,
     maxOuterCycles: 2,
+    plusCheckDelay: 60,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -24,6 +27,7 @@
     approveRetries:$('upi-approve-retries'),
     maxOuterCycles:$('upi-max-outer-cycles'),
     jobTimeout:    $('upi-job-timeout'),
+    plusCheckDelay:$('upi-plus-check-delay'),
     notifyToggle:  $('upi-notify-toggle'),
     jobList:       $('upi-job-list'),
     jobSummary:    $('upi-job-summary'),
@@ -59,6 +63,25 @@
   function fmtAmount(amount) {
     if (!amount) return '';
     return `₹${(amount / 100).toFixed(2)}`;
+  }
+
+  function parsePlusCheckDelay(value) {
+    const parsed = Number(value);
+    return Number.isInteger(parsed) && parsed >= 0 && parsed <= PLUS_CHECK_DELAY_MAX
+      ? parsed
+      : null;
+  }
+
+  function readPlusCheckDelay() {
+    const raw = dom.plusCheckDelay.value.trim();
+    return raw ? parsePlusCheckDelay(raw) : null;
+  }
+
+  function hydratePlusCheckDelay(value) {
+    const parsed = parsePlusCheckDelay(value);
+    if (parsed === null) return;
+    state.plusCheckDelay = parsed;
+    dom.plusCheckDelay.value = String(parsed);
   }
 
   // Countdown tới expires_at (unix seconds). Trả {text, expired}.
@@ -565,6 +588,11 @@
   dom.btnRun.addEventListener('click', async () => {
     const combos = dom.comboInput.value.trim();
     if (!combos) { await Dialog.alert({ message: 'Paste accounts first.' }); return; }
+    const plusCheckDelay = readPlusCheckDelay();
+    if (plusCheckDelay === null) {
+      await Dialog.alert({ message: PLUS_CHECK_DELAY_ERROR });
+      return;
+    }
     dom.btnRun.disabled = true;
     try {
       const _modeMap = {
@@ -580,8 +608,10 @@
           max_concurrent: target,
           job_timeout: jobTimeout,
           approve_retries: approveRetries,
+          plus_check_delay: plusCheckDelay,
         }),
       });
+      state.plusCheckDelay = plusCheckDelay;
       await api('/api/upi/jobs', {
         method: 'POST',
         body: JSON.stringify({ combos }),
@@ -641,6 +671,25 @@
     } catch (err) { console.error(err); }
   });
 
+  dom.plusCheckDelay.addEventListener('change', async () => {
+    const previous = state.plusCheckDelay;
+    const val = readPlusCheckDelay();
+    if (val === null) {
+      dom.plusCheckDelay.value = String(previous);
+      await Dialog.alert({ message: PLUS_CHECK_DELAY_ERROR });
+      return;
+    }
+    try {
+      await api('/api/upi/config', {
+        method: 'POST', body: JSON.stringify({ plus_check_delay: val }),
+      });
+      state.plusCheckDelay = val;
+    } catch (err) {
+      dom.plusCheckDelay.value = String(previous);
+      await Dialog.alert({ message: 'Không lưu được Plus-check delay: ' + err.message });
+    }
+  });
+
   dom.notifyToggle.addEventListener('change', async () => {
     const enabled = dom.notifyToggle.checked;
     try {
@@ -677,6 +726,7 @@
       dom.maxOuterCycles.value = snap.max_outer_cycles;
     }
     if (snap.job_timeout) dom.jobTimeout.value = snap.job_timeout;
+    if (snap.plus_check_delay != null) hydratePlusCheckDelay(snap.plus_check_delay);
 
     // Revoke blob cho job không còn trong snapshot (cleanup khi server clear).
     const incomingIds = new Set(snap.jobs.map((j) => j.id));
@@ -776,6 +826,7 @@
       state.maxOuterCycles = cfg.max_outer_cycles;
     }
     if (cfg.job_timeout) dom.jobTimeout.value = cfg.job_timeout;
+    if (cfg.plus_check_delay != null) hydratePlusCheckDelay(cfg.plus_check_delay);
     state.approveRetries = cfg.approve_retries;
     dom.notifyToggle.checked = !!cfg.notify_enabled;
   }).catch(() => {});

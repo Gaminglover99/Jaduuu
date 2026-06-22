@@ -232,7 +232,7 @@
           <input type="number" id="upi-job-timeout" value="1800" min="60" max="7200" step="60" />
         </label>
         <span class="settings-divider" aria-hidden="true"></span>
-        <label class="toggle-wrap" id="upi-notify-wrap" title="Bật để gửi QR + thông tin account qua Telegram khi job xong">
+        <label class="toggle-wrap" id="upi-notify-wrap" title="Worker nhận QR + tag; admin nhận combo khi account lên Plus">
           <input type="checkbox" id="upi-notify-toggle" />
           <span class="toggle-track"><span class="toggle-thumb"></span></span>
           <span class="toggle-label">Gửi Telegram</span>
@@ -241,6 +241,18 @@
         <span class="muted upi-fixed-note" title="Các biến này fix cứng trong code">
           fixed: PROMO=1 · PROXY_FROM_STEP=3 · QR_CONFIRM=1 · QR_APPROVE=1 · APPROVE_DELAY=3s · VARIANTS=qr_code,empty,flow_qr,intent
         </span> -->
+      </div>
+    </div>
+    <div class="card-settings">
+      <div class="card-settings-row">
+        <label class="input-group config-field-short" title="Chờ sau khi QR hết hạn rồi kiểm tra account đã lên Plus">
+          <span class="input-label">Plus-check delay (s)</span>
+          <input type="number" id="upi-plus-check-delay" value="60" min="0" max="3600" step="1"
+            aria-describedby="upi-plus-check-delay-hint" />
+        </label>
+        <span id="upi-plus-check-delay-hint" class="input-hint">
+          Nên ≤ vài giờ do TTL access-token; delay quá lớn có thể check false-negative.
+        </span>
       </div>
     </div>
     <div class="card-actions">
@@ -605,7 +617,9 @@
 
       <div class="settings-section-body">
         <p class="settings-hint muted">
-          Bot token lấy từ <code>@BotFather</code>. Chat ID là ID cá nhân/nhóm nhận thông báo (lấy qua <code>@userinfobot</code>). Khi bật toggle <strong>Gửi Telegram</strong> ở tab UPI QR, mỗi job thành công sẽ gửi ảnh QR kèm thời gian hết hạn (giờ VN + IN) và 1 tin reply chứa <code>email|pass|secret</code> dạng spoiler.
+          Bot token lấy từ <code>@BotFather</code>; Chat ID lấy qua <code>@userinfobot</code>.
+          Khi bật <strong>Gửi Telegram</strong>, nhóm worker nhận ảnh QR + thời gian hết hạn rồi được reply tag trạng thái Plus.
+          Nhóm admin chỉ nhận combo <code>email|password|secret</code> khi account được xác nhận Plus. Hai Chat ID phải khác nhau.
         </p>
 
         <label class="input-group">
@@ -613,8 +627,12 @@
           <input type="text" id="telegram-bot-token" placeholder="123456:ABC-DEF..." spellcheck="false" autocomplete="off" />
         </label>
         <label class="input-group">
-          <span class="input-label">Chat ID</span>
+          <span class="input-label">Worker Chat ID</span>
           <input type="text" id="telegram-chat-id" placeholder="vd: 123456789 hoặc -100123..." spellcheck="false" autocomplete="off" />
+        </label>
+        <label class="input-group">
+          <span class="input-label">Admin Chat ID</span>
+          <input type="text" id="tg-admin-chat-id" placeholder="vd: -100987..." spellcheck="false" autocomplete="off" />
         </label>
 
         <div class="proxy-pool-toolbar">

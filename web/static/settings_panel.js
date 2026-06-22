@@ -80,6 +80,7 @@
     // Telegram section
     dom.tgBotToken = $("telegram-bot-token");
     dom.tgChatId = $("telegram-chat-id");
+    dom.tgAdminChatId = $("tg-admin-chat-id");
     dom.tgSave = $("telegram-save");
     dom.tgTest = $("telegram-test");
     dom.tgStatus = $("telegram-status");
@@ -317,12 +318,21 @@
     dom.tgBadge.className = "badge " + (configured ? "badge-success" : "badge-muted");
   }
 
+  function telegramConfigPayload() {
+    return {
+      bot_token: dom.tgBotToken.value.trim(),
+      chat_id: dom.tgChatId.value.trim(),
+      admin_chat_id: dom.tgAdminChatId.value.trim(),
+    };
+  }
+
   function loadTelegram() {
     if (!dom.tgBotToken) return Promise.resolve();
     return api("/api/telegram/config")
       .then(function (data) {
         dom.tgBotToken.value = data.bot_token || "";
         dom.tgChatId.value = data.chat_id || "";
+        dom.tgAdminChatId.value = data.admin_chat_id || "";
         setTgBadge(!!data.configured);
         tgState.loaded = true;
       })
@@ -338,10 +348,7 @@
     setTgStatus("Đang lưu…", null);
     api("/api/telegram/config", {
       method: "POST",
-      body: JSON.stringify({
-        bot_token: dom.tgBotToken.value.trim(),
-        chat_id: dom.tgChatId.value.trim(),
-      }),
+      body: JSON.stringify(telegramConfigPayload()),
     })
       .then(function (data) {
         setTgBadge(!!data.configured);
@@ -365,10 +372,7 @@
     // Lưu trước rồi test để dùng giá trị mới nhất.
     api("/api/telegram/config", {
       method: "POST",
-      body: JSON.stringify({
-        bot_token: dom.tgBotToken.value.trim(),
-        chat_id: dom.tgChatId.value.trim(),
-      }),
+      body: JSON.stringify(telegramConfigPayload()),
     })
       .then(function () { return api("/api/telegram/test", { method: "POST" }); })
       .then(function () { setTgStatus("Đã gửi tin test — kiểm tra Telegram.", "ok"); })
