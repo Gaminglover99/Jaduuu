@@ -71,8 +71,8 @@ _EXACT_KEYS: frozenset[str] = frozenset([
     "autoreg.concurrency", "autoreg.poll_interval",
     "autoreg.logs_url", "autoreg.api_key",
     "upi.max_concurrent", "upi.job_timeout", "upi.approve_retries",
-    "upi.max_outer_cycles", "upi.notify_enabled",
-    "telegram.bot_token", "telegram.chat_id",
+    "upi.max_outer_cycles", "upi.notify_enabled", "upi.plus_check_delay",
+    "telegram.bot_token", "telegram.chat_id", "telegram.admin_chat_id",
     "ui.active_tab", "ui.link_mode",
     "web.auth_token",
 ])
@@ -84,6 +84,13 @@ _SENSITIVE_KEYS: frozenset[str] = frozenset([
     "telegram.bot_token",
     "web.auth_token",
 ])
+
+
+def _clean_chat_setting_value(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
 
 
 # --- Type constraint validators (design §3, R3.6) ---
@@ -428,6 +435,17 @@ def _validate_type_constraint(key: str, value: Any) -> None:
             )
         return
 
+    if key == "upi.plus_check_delay":
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise RepositoryError(
+                "set", TypeError(f"{key}: must be int, got {type(value).__name__}")
+            )
+        if not (0 <= value <= 3600):
+            raise RepositoryError(
+                "set", ValueError(f"{key}: must be in [0, 3600], got {value}")
+            )
+        return
+
     # --- telegram namespace ---
     if key == "telegram.bot_token":
         if value is not None and not isinstance(value, str):
@@ -440,7 +458,7 @@ def _validate_type_constraint(key: str, value: Any) -> None:
             )
         return
 
-    if key == "telegram.chat_id":
+    if key in ("telegram.chat_id", "telegram.admin_chat_id"):
         if value is not None and not isinstance(value, str):
             raise RepositoryError(
                 "set", TypeError(f"{key}: must be str or null, got {type(value).__name__}")
@@ -2531,6 +2549,43 @@ class SettingsRepository:
         """Type-check theo bảng R3.6. Dispatch tới module-level validator."""
         _validate_type_constraint(key, value)
 
+    def _read_setting_value(self, key: str, conn: Any | None = None) -> Any:
+        db = conn if conn is not None else self._engine.raw_connection()
+        row = db.execute(
+            "SELECT value FROM settings WHERE key = ?", (key,)
+        ).fetchone()
+        if row is None or row["value"] is None:
+            return None
+        return json.loads(row["value"])
+
+    def _validate_telegram_chat_separation(
+        self,
+        pending: dict[str, Any],
+        *,
+        conn: Any | None = None,
+    ) -> None:
+        """Worker/admin Telegram groups must stay distinct for every write path."""
+        chat_keys = {"telegram.chat_id", "telegram.admin_chat_id"}
+        if not chat_keys.intersection(pending):
+            return
+        worker = pending.get(
+            "telegram.chat_id",
+            self._read_setting_value("telegram.chat_id", conn),
+        )
+        admin = pending.get(
+            "telegram.admin_chat_id",
+            self._read_setting_value("telegram.admin_chat_id", conn),
+        )
+        worker_chat = _clean_chat_setting_value(worker)
+        admin_chat = _clean_chat_setting_value(admin)
+        if worker_chat and admin_chat and worker_chat == admin_chat:
+            raise RepositoryError(
+                "set",
+                ValueError(
+                    "telegram.admin_chat_id must differ from telegram.chat_id"
+                ),
+            )
+
     # ── CRUD ────────────────────────────────────────────────────────────────
 
     def get(self, key: str):
@@ -2538,16 +2593,8 @@ class SettingsRepository:
 
         Raise RepositoryError nếu value corrupt (R3.3).
         """
-        conn = self._engine.raw_connection()
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key = ?", (key,)
-        ).fetchone()
-        if row is None:
-            return None
-        if row["value"] is None:
-            return None
         try:
-            return json.loads(row["value"])
+            return self._read_setting_value(key)
         except json.JSONDecodeError as exc:
             raise RepositoryError("get", exc) from exc
 
@@ -2559,10 +2606,11 @@ class SettingsRepository:
         encoded = json.dumps(
             value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
-        self._with_retry(lambda: self._do_set(key, encoded))
+        self._with_retry(lambda: self._do_set(key, value, encoded))
 
-    def _do_set(self, key: str, encoded: str) -> None:
+    def _do_set(self, key: str, value, encoded: str) -> None:
         with self._engine.get_connection() as conn:
+            self._validate_telegram_chat_separation({key: value}, conn=conn)
             existing = conn.execute(
                 "SELECT 1 FROM settings WHERE key = ?", (key,)
             ).fetchone()
@@ -2651,6 +2699,7 @@ class SettingsRepository:
 
     def _do_bulk_set(self, items) -> None:
         with self._engine.get_connection() as conn:
+            self._validate_telegram_chat_separation(dict(items), conn=conn)
             keys_written = []
             for key, value in items.items():
                 encoded = json.dumps(
