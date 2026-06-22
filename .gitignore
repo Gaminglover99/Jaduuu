@@ -95,4 +95,10 @@ plans
 # Real account credentials — NEVER commit (password / refresh_token / 2FA)
 test/accounts_cleaned.txt
 test/check_clean_credentials.py
+<<<<<<< HEAD
 rust_upi_bot/target/
+=======
+.agents
+.codex
+.claude
+>>>>>>> 68d401d (docs(CLAUDE.md): update UPI re-login cycle with proxy rotation and connection error handling details)
