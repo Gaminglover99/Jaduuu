@@ -146,6 +146,7 @@ async def on_startup():
         "job_timeout": um.job_timeout,
         "approve_retries": um.approve_retries,
         "max_outer_cycles": um.max_outer_cycles,
+        "plus_check_delay": um.plus_check_delay,
         "jobs": um.list_jobs(),
     }])
 
@@ -1657,12 +1658,14 @@ class SetUpiConfigRequest(BaseModel):
     job_timeout: float | None = Field(default=None, ge=60, le=7200)
     approve_retries: int | None = Field(default=None, ge=1, le=2000)
     max_outer_cycles: int | None = Field(default=None, ge=1, le=5)
+    plus_check_delay: int | None = Field(default=None, ge=0, le=3600)
     notify_enabled: bool | None = Field(default=None)
 
 
 class SetTelegramConfigRequest(BaseModel):
     bot_token: str | None = Field(default=None, max_length=200)
     chat_id: str | None = Field(default=None, max_length=64)
+    admin_chat_id: str | None = Field(default=None, max_length=64)
 
 
 @app.get("/api/upi/jobs")
@@ -1673,6 +1676,7 @@ async def list_upi_jobs() -> JSONResponse:
         "job_timeout": um.job_timeout,
         "approve_retries": um.approve_retries,
         "max_outer_cycles": um.max_outer_cycles,
+        "plus_check_delay": um.plus_check_delay,
         "jobs": um.list_jobs(),
     })
 
@@ -1773,6 +1777,7 @@ async def get_upi_config() -> JSONResponse:
         "job_timeout": um.job_timeout,
         "approve_retries": um.approve_retries,
         "max_outer_cycles": um.max_outer_cycles,
+        "plus_check_delay": um.plus_check_delay,
         "notify_enabled": get_telegram_notifier().enabled,
     })
 
@@ -1806,6 +1811,12 @@ async def set_upi_config(payload: SetUpiConfigRequest) -> JSONResponse:
             settings_writes["upi.max_outer_cycles"] = payload.max_outer_cycles
         except ValueError as exc:
             raise HTTPException(400, str(exc))
+    if payload.plus_check_delay is not None:
+        try:
+            um.set_plus_check_delay(payload.plus_check_delay)
+            settings_writes["upi.plus_check_delay"] = payload.plus_check_delay
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
     if payload.notify_enabled is not None:
         get_telegram_notifier().set_enabled(payload.notify_enabled)
         settings_writes["upi.notify_enabled"] = payload.notify_enabled
@@ -1821,6 +1832,7 @@ async def set_upi_config(payload: SetUpiConfigRequest) -> JSONResponse:
         "job_timeout": um.job_timeout,
         "approve_retries": um.approve_retries,
         "max_outer_cycles": um.max_outer_cycles,
+        "plus_check_delay": um.plus_check_delay,
         "notify_enabled": get_telegram_notifier().enabled,
     })
 
@@ -1833,6 +1845,7 @@ async def get_telegram_config() -> JSONResponse:
     return JSONResponse({
         "bot_token": n.bot_token or "",
         "chat_id": n.chat_id or "",
+        "admin_chat_id": n.admin_chat_id or "",
         "configured": n.configured,
         "notify_enabled": n.enabled,
     })
@@ -1840,20 +1853,43 @@ async def get_telegram_config() -> JSONResponse:
 
 @app.post("/api/telegram/config")
 async def set_telegram_config(payload: SetTelegramConfigRequest) -> JSONResponse:
-    """Lưu bot_token + chat_id → update notifier live + write-through DB."""
+    """Lưu Telegram worker/admin routing → notifier live + write-through DB."""
     from .telegram_notifier import get_telegram_notifier
+
     n = get_telegram_notifier()
+    repo = _get_settings_repo()
+    provided = set(
+        getattr(
+            payload,
+            "model_fields_set",
+            getattr(payload, "__fields_set__", set()),
+        )
+    )
     bot_token = (payload.bot_token or "").strip() or None
     chat_id = (payload.chat_id or "").strip() or None
-    n.set_credentials(bot_token, chat_id)
+    admin_provided = "admin_chat_id" in provided
+    if admin_provided:
+        admin_chat_id = (payload.admin_chat_id or "").strip() or None
+    else:
+        admin_chat_id = repo.get("telegram.admin_chat_id")
+        admin_chat_id = (admin_chat_id or "").strip() or None
+    if chat_id and admin_chat_id and chat_id == admin_chat_id:
+        raise HTTPException(
+            400,
+            "admin_chat_id trùng chat_id (worker) — phải là 2 nhóm khác nhau",
+        )
+    settings_writes: dict[str, Any] = {
+        "telegram.bot_token": bot_token,
+        "telegram.chat_id": chat_id,
+    }
+    if admin_provided:
+        settings_writes["telegram.admin_chat_id"] = admin_chat_id
     try:
-        _get_settings_repo().bulk_set({
-            "telegram.bot_token": bot_token,
-            "telegram.chat_id": chat_id,
-        })
+        repo.bulk_set(settings_writes)
     except Exception as exc:  # noqa: BLE001
         _log.warning("Telegram config write-through failed: %s", exc)
-        return JSONResponse({"configured": n.configured, "persist_error": str(exc)})
+        raise HTTPException(500, f"persist telegram config failed: {exc}") from exc
+    n.set_credentials(bot_token, chat_id, admin_chat_id)
     return JSONResponse({"configured": n.configured})
 
 
@@ -1883,16 +1919,17 @@ async def debug_telegram() -> JSONResponse:
         "bot_token_present": bool(token),
         "bot_token_preview": (token[:8] + "..." + token[-4:]) if len(token) >= 16 else (token[:4] + "..." if token else ""),
         "chat_id": n.chat_id or "",
+        "admin_configured": bool(n.admin_chat_id),
     })
 
 
 @app.post("/api/upi/jobs/{job_id}/notify")
 async def notify_upi_job(job_id: str) -> JSONResponse:
-    """Trigger gửi Telegram cho 1 job đã success — bỏ qua check ``enabled``.
+    """Resend QR vào worker group cho mọi job đã có QR — bỏ qua ``enabled``.
 
-    Dùng để test/khắc phục khi user thấy job success nhưng tin Telegram không
-    về: bypass mọi nhánh skip, gọi thẳng notify_upi_qr → trả lỗi cụ thể
-    nếu fail (HTTP status, body của Telegram API).
+    Dùng để test/khắc phục khi user thấy job đã có QR nhưng tin Telegram không
+    về, kể cả job approve fail nhưng vẫn có QR. Endpoint này không resend combo
+    admin.
     """
     from .telegram_notifier import TelegramNotifyError, get_telegram_notifier
 
@@ -1900,28 +1937,26 @@ async def notify_upi_job(job_id: str) -> JSONResponse:
     job = um.jobs.get(job_id)
     if job is None:
         raise HTTPException(404, "job not found")
-    if job.status != "success" or not job.qr_path:
-        raise HTTPException(400, f"job chưa success hoặc không có QR (status={job.status}, qr={bool(job.qr_path)})")
+    if not job.qr_path:
+        raise HTTPException(400, f"job không có QR (status={job.status})")
     n = get_telegram_notifier()
     if not n.configured:
         raise HTTPException(400, "telegram chưa cấu hình bot_token/chat_id")
     # Bỏ qua flag enabled — đây là endpoint manual.
+    previous_enabled = n.enabled
     n.set_enabled(True)
     try:
         await n.notify_upi_qr(
             email=job.email,
-            password=job.password,
-            secret=job.secret,
-            amount=job.amount,
             qr_path=job.qr_path,
             qr_expires_at=job.qr_expires_at,
-            checkout_session=job.checkout_session,
-            return_url=job.return_url,
         )
     except TelegramNotifyError as exc:
         raise HTTPException(400, f"telegram fail: {exc}")
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"{type(exc).__name__}: {exc}")
+    finally:
+        n.set_enabled(previous_enabled)
     return JSONResponse({"ok": True})
 
 
