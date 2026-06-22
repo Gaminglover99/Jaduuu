@@ -24,7 +24,15 @@ import gpt_signup_hybrid.session_phase as sp  # noqa: E402
 from gpt_signup_hybrid.session_phase import SessionError  # noqa: E402
 from gpt_signup_hybrid.web.manager import UpiJob, UpiJobManager  # noqa: E402
 
-_REQUIRED_KEYS = {"ok", "plan", "is_plus", "expires", "checked_at", "error"}
+_REQUIRED_KEYS = {
+    "ok",
+    "plan",
+    "is_plus",
+    "source",
+    "expires",
+    "checked_at",
+    "error",
+}
 
 
 def _make_job(*, cookies=True, token="eyJlogintoken"):
@@ -83,6 +91,9 @@ def t12_check_plan_uses_live() -> int:
     if not (res["ok"] is True and res["plan"] == "plus" and res["is_plus"] is True):
         print(f"[FAIL] t12 :: live không thắng cache → {res!r}", flush=True)
         return 1
+    if res["source"] != "live":
+        print(f"[FAIL] t12 :: source phải là live → {res!r}", flush=True)
+        return 1
     # expires = session-expiry (M5), KHÔNG phải subscription expires_at.
     if res["expires"] != "2026-07-17T00:00:00Z":
         print(f"[FAIL] t12 :: expires sai nguồn (phải session, got {res['expires']!r})", flush=True)
@@ -112,6 +123,9 @@ def t13_check_plan_fallback() -> int:
     if not (res["ok"] is True and res["plan"] == "free" and res["is_plus"] is False):
         print(f"[FAIL] t13 :: fallback sai → {res!r}", flush=True)
         return 1
+    if res["source"] != "session_fallback":
+        print(f"[FAIL] t13 :: source phải là session_fallback → {res!r}", flush=True)
+        return 1
     if calls["entitlement"] != 1:
         print(f"[FAIL] t13 :: entitlement phải được gọi 1 lần, got {calls['entitlement']}", flush=True)
         return 1
@@ -130,6 +144,9 @@ def t14_check_plan_no_cookies() -> int:
 
     if res["ok"] is not False or "cookies" not in (res["error"] or ""):
         print(f"[FAIL] t14 :: thiếu cookies phải fail-soft → {res!r}", flush=True)
+        return 1
+    if res["source"] is not None:
+        print(f"[FAIL] t14 :: source fail-soft phải None → {res!r}", flush=True)
         return 1
     if calls["session"] != 0 or calls["entitlement"] != 0:
         print(f"[FAIL] t14 :: không được fetch khi thiếu cookies, got {calls}", flush=True)
@@ -151,6 +168,9 @@ def t15_plus_label_only() -> int:
     res = asyncio.run(um.check_plan("t"))
     if not (res["ok"] is True and res["plan"] == "pro" and res["is_plus"] is False):
         print(f"[FAIL] t15 :: Pro active không được tính Plus → {res!r}", flush=True)
+        return 1
+    if res["source"] != "live":
+        print(f"[FAIL] t15 :: source phải là live → {res!r}", flush=True)
         return 1
     print("[PASS] t15 :: Pro active → is_plus False (strict Plus-only)", flush=True)
     return 0

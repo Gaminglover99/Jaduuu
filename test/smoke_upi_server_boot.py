@@ -65,6 +65,7 @@ def main() -> int:
         assert "approve_retries" in data
         assert data["max_concurrent"] >= 1
         assert data["approve_retries"] >= 1
+        assert data["plus_check_delay"] == 60
 
     def t02_jobs_list_no_token_401():
         r = client.get("/api/upi/jobs")
@@ -77,24 +78,32 @@ def main() -> int:
         assert data["max_concurrent"] >= 1
         assert data["job_timeout"] >= 60
         assert data["approve_retries"] >= 1
+        assert data["plus_check_delay"] == 60
 
     def t04_config_set_writethrough():
         r = client.post(
             "/api/upi/config",
             headers=headers,
-            json={"max_concurrent": 5, "approve_retries": 200, "job_timeout": 600},
+            json={
+                "max_concurrent": 5,
+                "approve_retries": 200,
+                "job_timeout": 600,
+                "plus_check_delay": 120,
+            },
         )
         assert r.status_code == 200, f"{r.status_code}: {r.text[:300]}"
         data = r.json()
         assert data["max_concurrent"] == 5
         assert data["approve_retries"] == 200
         assert data["job_timeout"] == 600
+        assert data["plus_check_delay"] == 120
         # Verify settings store cũng đã ghi.
         from gpt_signup_hybrid.db.repositories import SettingsRepository
         repo = SettingsRepository(srv._engine)  # type: ignore[arg-type]
         assert repo.get("upi.max_concurrent") == 5
         assert repo.get("upi.approve_retries") == 200
         assert repo.get("upi.job_timeout") == 600
+        assert repo.get("upi.plus_check_delay") == 120
 
     def t05_config_validation_400():
         r = client.post(
@@ -148,6 +157,81 @@ def main() -> int:
         for j in data["jobs"]:
             client.delete(f"/api/upi/jobs/{j['id']}", headers=headers)
 
+    def t13_telegram_config_roundtrip():
+        r = client.post(
+            "/api/telegram/config",
+            headers=headers,
+            json={
+                "bot_token": "123:ABC",
+                "chat_id": "-100worker",
+                "admin_chat_id": "-100admin",
+            },
+        )
+        assert r.status_code == 200, f"{r.status_code}: {r.text[:300]}"
+        assert r.json()["configured"] is True
+
+        r = client.get("/api/telegram/config", headers=headers)
+        assert r.status_code == 200
+        data = r.json()
+        assert data["chat_id"] == "-100worker"
+        assert data["admin_chat_id"] == "-100admin"
+
+        from gpt_signup_hybrid.db.repositories import SettingsRepository
+        repo = SettingsRepository(srv._engine)  # type: ignore[arg-type]
+        assert repo.get("telegram.chat_id") == "-100worker"
+        assert repo.get("telegram.admin_chat_id") == "-100admin"
+
+        r = client.post(
+            "/api/telegram/config",
+            headers=headers,
+            json={
+                "bot_token": "456:DEF",
+                "chat_id": "-100worker2",
+            },
+        )
+        assert r.status_code == 200, f"{r.status_code}: {r.text[:300]}"
+        data = client.get("/api/telegram/config", headers=headers).json()
+        assert data["chat_id"] == "-100worker2"
+        assert data["admin_chat_id"] == "-100admin"
+        assert repo.get("telegram.chat_id") == "-100worker2"
+        assert repo.get("telegram.admin_chat_id") == "-100admin"
+
+    def t14_telegram_rejects_same_groups():
+        r = client.post(
+            "/api/telegram/config",
+            headers=headers,
+            json={
+                "bot_token": "123:ABC",
+                "chat_id": "-100same",
+                "admin_chat_id": "-100same",
+            },
+        )
+        assert r.status_code == 400
+        data = client.get("/api/telegram/config", headers=headers).json()
+        assert data["chat_id"] == "-100worker2"
+        assert data["admin_chat_id"] == "-100admin"
+
+    def t15_telegram_debug_redacts_admin_id():
+        r = client.get("/api/telegram/debug", headers=headers)
+        assert r.status_code == 200
+        data = r.json()
+        assert data["admin_configured"] is True
+        assert "admin_chat_id" not in data
+        assert "-100admin" not in r.text
+
+    def t16_settings_api_rejects_same_groups():
+        r = client.post(
+            "/api/settings/bulk",
+            headers=headers,
+            json={
+                "items": {
+                    "telegram.chat_id": "-100generic",
+                    "telegram.admin_chat_id": "-100generic",
+                },
+            },
+        )
+        assert r.status_code == 422, f"{r.status_code}: {r.text[:300]}"
+
     tests = [
         ("01 GET /api/upi/jobs với token", t01_jobs_list_with_token),
         ("02 GET /api/upi/jobs không token → 401", t02_jobs_list_no_token_401),
@@ -161,6 +245,10 @@ def main() -> int:
         ("10 GET / serve HTML kèm tab UPI", t10_html_serves_upi_tab),
         ("11 GET /static/upi.js", t11_static_upi_js),
         ("12 POST /api/upi/jobs với combo sai → job error", t12_add_invalid_combo_creates_error_job),
+        ("13 Telegram config round-trip", t13_telegram_config_roundtrip),
+        ("14 Telegram rejects same groups", t14_telegram_rejects_same_groups),
+        ("15 Telegram debug redacts admin", t15_telegram_debug_redacts_admin_id),
+        ("16 generic Settings rejects same groups", t16_settings_api_rejects_same_groups),
     ]
 
     with client:

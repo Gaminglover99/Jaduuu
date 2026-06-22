@@ -84,22 +84,18 @@ async def _run() -> int:
         print(f"[FAIL] TC-01 — sendMessage test FAIL: {exc}", flush=True)
         return 1
 
-    # Gửi QR + combo (multipart)
+    # Gửi QR worker-only (multipart)
     try:
-        sent = await notifier.notify_upi_qr(
+        message_id = await notifier.notify_upi_qr(
             email="smoke_test@example.com",
-            password="GPT#smoke_test",
-            secret="JBSWY3DPEHPK3PXP",
-            amount=amount,
             qr_path=str(qr_path),
             qr_expires_at=int(time.time()) + expires_in,
-            checkout_session="cs_test_smoke",
             log=lambda m: print(f"  log: {m}", flush=True),
         )
-        if sent:
-            print("[PASS] TC-02 — sendPhoto + reply combo OK", flush=True)
+        if message_id is not None:
+            print(f"[PASS] TC-02 — sendPhoto worker OK (message_id={message_id})", flush=True)
         else:
-            print("[FAIL] TC-02 — notify_upi_qr trả False (skip path)", flush=True)
+            print("[FAIL] TC-02 — notify_upi_qr trả None (skip path)", flush=True)
             return 1
     except TelegramNotifyError as exc:
         print(f"[FAIL] TC-02 — notify_upi_qr fail: {exc}", flush=True)

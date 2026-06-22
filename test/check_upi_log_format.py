@@ -4,24 +4,13 @@ Chạy: python3 test/check_upi_log_format.py
 """
 from __future__ import annotations
 
-import importlib.util
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT.parent))
 
-
-def _load_module(name: str, rel_path: str):
-    spec = importlib.util.spec_from_file_location(name, ROOT / rel_path)
-    mod = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-u = _load_module("upi_runner_format", "web/upi_runner.py")
+from gpt_signup_hybrid.web import upi_runner as u  # noqa: E402
 fmt_step = u._fmt_step
 fmt_attempt = u._fmt_attempt
 fmt_kv = u._fmt_kv
@@ -77,7 +66,7 @@ print("[02:54:49]", fmt_step("5c", "page-refresh", "ok", "http=200  proxy=direct
 
 # QR + Telegram
 print("[02:54:49]", fmt_step("qr", "saved", "ok", "source=stripe_image  expires_at=1781622292"))
-print("[02:54:49]", "[tg]   sent            ✓  QR + combo (spoiler+code)")
+print("[02:54:49]", "[tg]   sent            ✓  QR worker message_id=123")
 
 # Final
 print("[02:54:50]", fmt_step("upi", "done", "ok", "qr=yes  total=20.0s"))

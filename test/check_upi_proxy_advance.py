@@ -43,13 +43,16 @@ def t03_proxy_advance_block() -> int:
         "proxy_virtual_attempt = 0",
         "_proxy_advance_enabled",
         "if _proxy_advance_enabled:",
-        "proxy_virtual_attempt = (current_batch + 1) * APPROVE_PROXY_BATCH",
+        # Advance logic refactor vào helper _advance_batch (DRY: backend_exception
+        # + connection-error dùng chung). Guard cả call site lẫn core expr.
+        "proxy_virtual_attempt = _advance_batch(proxy_virtual_attempt)",
+        "(current_batch + 1) * APPROVE_PROXY_BATCH",
     ]
     for n in needles:
         if n not in src:
             print(f"[FAIL] TC-03 advance block :: thiếu {n!r}", flush=True)
             return 1
-    print("[PASS] TC-03 advance block :: 4/4 markers found", flush=True)
+    print("[PASS] TC-03 advance block :: 5/5 markers found", flush=True)
     return 0
 
 
