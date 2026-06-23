@@ -36,6 +36,16 @@
     errorPane:     $('upi-error-pane'),
     btnCopyError:  $('upi-btn-copy-error'),
     btnClearDone:  $('upi-btn-clear-done'),
+    // Export Plus/Free
+    btnExport:     $('upi-btn-export'),
+    exportPanel:   $('upi-export-panel'),
+    exportWarn:    $('upi-export-warn'),
+    exportPlus:    $('upi-export-plus'),
+    exportFree:    $('upi-export-free'),
+    exportPlusCount: $('upi-export-plus-count'),
+    exportFreeCount: $('upi-export-free-count'),
+    btnCopyPlus:   $('upi-btn-copy-plus'),
+    btnCopyFree:   $('upi-btn-copy-free'),
     // Modal
     modal:         $('upi-qr-modal'),
     modalImg:      $('upi-qr-modal-img'),
@@ -637,6 +647,46 @@
   dom.btnClearDone.addEventListener('click', async () => {
     try { await api('/api/upi/jobs/clear-finished', { method: 'POST' }); }
     catch (err) { await Dialog.alert({ message: err.message }); }
+  });
+
+  // ── Export Plus/Free ──────────────────────────────────────────────
+  function flashCopied(btn) {
+    const old = btn.textContent;
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = old; }, 1000);
+  }
+
+  dom.btnExport.addEventListener('click', async () => {
+    try {
+      const d = await api('/api/upi/export');
+      dom.exportPlus.value = d.plus || '';
+      dom.exportFree.value = d.free || '';
+      dom.exportPlusCount.textContent = d.plus_count;
+      dom.exportFreeCount.textContent = d.free_count;
+      if (d.unchecked_count > 0) {
+        dom.exportWarn.textContent =
+          `⚠ ${d.unchecked_count} job success chưa Plus-check — đang xếp Free, check tay trước khi tin bucket Free.`;
+        dom.exportWarn.style.display = '';
+      } else {
+        dom.exportWarn.style.display = 'none';
+      }
+      dom.exportPanel.style.display = '';
+    } catch (err) {
+      // vd 403 khi bind non-loopback → hiện message trong panel, không vỡ UI.
+      dom.exportWarn.textContent = `Export lỗi: ${err.message}`;
+      dom.exportWarn.style.display = '';
+      dom.exportPanel.style.display = '';
+    }
+  });
+
+  dom.btnCopyPlus.addEventListener('click', () => {
+    window.GptUi.copyText(dom.exportPlus.value);
+    flashCopied(dom.btnCopyPlus);
+  });
+
+  dom.btnCopyFree.addEventListener('click', () => {
+    window.GptUi.copyText(dom.exportFree.value);
+    flashCopied(dom.btnCopyFree);
   });
 
   dom.approveRetries.addEventListener('change', async () => {

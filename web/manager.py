@@ -3916,6 +3916,8 @@ _DEFAULT_UPI_APPROVE_RETRIES = 500
 # + DB type-validator + runtime clamp ở runner).
 _DEFAULT_UPI_MAX_OUTER_CYCLES = 2
 _DEFAULT_UPI_PLUS_CHECK_DELAY = 60
+# Trạng thái terminal cho export combo (bỏ queued/running — chưa chốt).
+_TERMINAL_UPI = {"success", "error", "cancelled"}
 _PLUS_CHECK_MAX_SLEEP = 7200
 _PLUS_CHECK_TIMEOUT = 50
 _PlusCheckOutcome = Literal["plus", "expired", "error"]
@@ -4204,6 +4206,51 @@ class UpiJobManager:
 
     def list_jobs(self) -> list[dict[str, Any]]:
         return [self.jobs[jid].to_dict() for jid in self.order if jid in self.jobs]
+
+    def export_buckets(self) -> dict[str, Any]:
+        """Phân loại job terminal thành combo Plus/Free (text export).
+
+        Plus = job đã verify ``plan_check.is_plus == True`` (kể cả status=error
+        đã check tay). Free = còn lại (fail / chưa Plus-check / check ra
+        không-Plus). Bỏ job rác (placeholder combo lỗi: email không có '@' hoặc
+        password rỗng) + dedup theo email (Plus thắng Free; cùng bucket
+        last-wins). ``unchecked_count`` = job success chưa Plus-check đang xếp
+        Free (advisory cho UI — check tay trước khi tin bucket Free).
+
+        PHẢI giữ SYNC (không await): UpiJobManager không có lock, snapshot
+        list(self.order) + đọc field thuần để tránh "dict changed size during
+        iteration" nếu worker mutate jobs đồng thời.
+        """
+        plus_by_email: dict[str, str] = {}
+        free_by_email: dict[str, str] = {}
+        unchecked = 0
+        for jid in list(self.order):                   # snapshot
+            job = self.jobs.get(jid)
+            if job is None or job.status not in _TERMINAL_UPI:
+                continue
+            email = (job.email or "").strip()
+            if "@" not in email or not job.password:   # bỏ combo lỗi / placeholder
+                continue
+            key = email.lower()
+            line = f"{email}|{job.password}|{job.secret or ''}"
+            pc = job.plan_check
+            is_plus = bool(pc and pc.get("is_plus") is True)
+            if job.status == "success" and pc is None:
+                unchecked += 1
+            if is_plus:
+                plus_by_email[key] = line
+                free_by_email.pop(key, None)           # email đã Plus → bỏ bản Free
+            elif key not in plus_by_email:
+                free_by_email[key] = line
+        plus = list(plus_by_email.values())
+        free = list(free_by_email.values())
+        return {
+            "plus": plus,
+            "free": free,
+            "plus_count": len(plus),
+            "free_count": len(free),
+            "unchecked_count": unchecked,
+        }
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         job = self.jobs.get(job_id)

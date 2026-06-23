@@ -267,12 +267,33 @@
     <header class="card-head">
       <h2>Jobs</h2>
       <div class="card-head-actions">
+        <button id="upi-btn-export" class="btn btn-ghost btn-small">Export Plus/Free</button>
         <button id="upi-btn-clear-done" class="btn btn-ghost btn-small">Clear Done</button>
         <span class="muted" id="upi-job-summary">0 total</span>
       </div>
     </header>
     <div id="upi-job-list" class="job-list">
       <div class="empty">Paste accounts and click Get UPI QR.</div>
+    </div>
+    <div class="upi-export-panel" id="upi-export-panel" style="display:none;">
+      <div class="muted upi-export-note">Export phản ánh session RAM hiện tại — mất khi restart server.</div>
+      <div class="upi-export-warn" id="upi-export-warn" style="display:none;"></div>
+      <div class="upi-export-cols">
+        <div class="upi-export-col">
+          <div class="row-between">
+            <span class="muted">Plus (<span id="upi-export-plus-count">0</span>)</span>
+            <button id="upi-btn-copy-plus" class="btn btn-ghost btn-small">Copy</button>
+          </div>
+          <textarea id="upi-export-plus" class="combo-textarea" readonly></textarea>
+        </div>
+        <div class="upi-export-col">
+          <div class="row-between">
+            <span class="muted">Free (<span id="upi-export-free-count">0</span>)</span>
+            <button id="upi-btn-copy-free" class="btn btn-ghost btn-small">Copy</button>
+          </div>
+          <textarea id="upi-export-free" class="combo-textarea" readonly></textarea>
+        </div>
+      </div>
     </div>
   </section>
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -1679,6 +1680,37 @@ async def list_upi_jobs() -> JSONResponse:
         "plus_check_delay": um.plus_check_delay,
         "jobs": um.list_jobs(),
     })
+
+
+@app.get("/api/upi/export")
+async def export_upi_buckets() -> JSONResponse:
+    """Export combo job UPI theo 2 bucket Plus/Free (text copy-được).
+
+    Payload chứa password + 2FA plaintext → mặc định chặn khi bind non-loopback
+    (credential không rời máy local qua LAN/proxy); no-store để tránh cache.
+    Opt-in GSH_ALLOW_EXPORT=1 để mở khi chạy trong Docker (app bind 0.0.0.0
+    nhưng container chỉ publish ra 127.0.0.1 → thực tế vẫn loopback). Plus = job
+    verify plan_check.is_plus; Free = còn lại. Chỉ job terminal trong RAM session
+    hiện tại. Auth qua middleware chung (mọi /api/*).
+    """
+    if not _is_loopback_bind and os.environ.get("GSH_ALLOW_EXPORT") != "1":
+        raise HTTPException(
+            403,
+            "export bị chặn khi bind non-loopback (chứa credential plaintext); "
+            "set GSH_ALLOW_EXPORT=1 nếu container chỉ publish ra loopback",
+        )
+    um = get_upi_manager()
+    b = um.export_buckets()
+    return JSONResponse(
+        {
+            "plus": "\n".join(b["plus"]),
+            "free": "\n".join(b["free"]),
+            "plus_count": b["plus_count"],
+            "free_count": b["free_count"],
+            "unchecked_count": b["unchecked_count"],
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/upi/jobs/{job_id}")

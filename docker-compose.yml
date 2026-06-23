@@ -26,6 +26,10 @@ services:
       # Hard-required: app bind 0.0.0.0 trong container → token bắt buộc.
       # Fail-fast lúc 'compose up' nếu thiếu (rõ ràng hơn lỗi runtime).
       - GPT_SIGNUP_WEB_TOKEN=${GPT_SIGNUP_WEB_TOKEN:?GPT_SIGNUP_WEB_TOKEN bắt buộc (web bind 0.0.0.0)}
+      # Mở /api/upi/export (combo Plus/Free, chứa credential plaintext). App bind
+      # 0.0.0.0 trong container nhưng ports chỉ publish ra 127.0.0.1 → thực tế
+      # loopback, an toàn bật. Set =0 nếu publish ra LAN/0.0.0.0 trực tiếp.
+      - GSH_ALLOW_EXPORT=${GSH_ALLOW_EXPORT:-1}
     ports:
       - "127.0.0.1:8083:8083"
     volumes:
