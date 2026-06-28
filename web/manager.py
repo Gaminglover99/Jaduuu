@@ -3916,9 +3916,16 @@ _DEFAULT_UPI_APPROVE_RETRIES = 500
 # + DB type-validator + runtime clamp ở runner).
 _DEFAULT_UPI_MAX_OUTER_CYCLES = 2
 _DEFAULT_UPI_PLUS_CHECK_DELAY = 60
+# Per-group live-QR limit. 0 = gate tắt (opt-in). Range [0,50] (validate 4 lớp:
+# Pydantic + setter + DB type-validator + runtime clamp ở apply_settings).
+_DEFAULT_UPI_MAX_LIVE_QR = 0
 # Trạng thái terminal cho export combo (bỏ queued/running — chưa chốt).
 _TERMINAL_UPI = {"success", "error", "cancelled"}
 _PLUS_CHECK_MAX_SLEEP = 7200
+# Trần thời gian giữ slot live-QR (rolling window). Tách riêng khỏi
+# _PLUS_CHECK_MAX_SLEEP: clamp timer expiry để không sleep vô hạn nếu
+# qr_expires_at bất thường, nhưng vẫn độc lập với delay của Plus-check.
+_QR_SLOT_MAX_SLEEP = 7200
 _PLUS_CHECK_TIMEOUT = 50
 _PlusCheckOutcome = Literal["plus", "expired", "error"]
 
@@ -3962,6 +3969,16 @@ class UpiJob:
     _active_proxy_line: str | None = field(default=None, repr=False)
     _proxy_knobs: dict | None = field(default=None, repr=False)
     _tg_worker_msg_id: int | None = field(default=None, repr=False)
+    # Worker group đã gửi QR (snapshot lúc gửi) — plus-check reply đúng group kể
+    # cả khi worker list đổi runtime / job retry.
+    _tg_worker_chat_id: str | None = field(default=None, repr=False)
+    # Group thực notifier đã gửi QR tới (= group hoặc worker[0] khi fallback) —
+    # single-source attribution cho batch counter, không tin _tg_worker_chat_id
+    # (None ở fallback, có thể trùng worker[0] tình cờ).
+    _tg_attrib_chat_id: str | None = field(default=None, repr=False)
+    # Epoch của batch lúc gửi QR — counter bỏ outcome có epoch != epoch hiện tại
+    # (late plus-check của batch đã reset không rò count sang batch mới).
+    _batch_epoch: int = field(default=0, repr=False)
     # Cache kết quả check-session gần nhất để frontend không phải re-fetch khi
     # user mở lại UI / re-render. None = chưa check bao giờ.
     plan_check: dict[str, Any] | None = None
@@ -4021,12 +4038,31 @@ class UpiJobManager:
         self._approve_retries = _DEFAULT_UPI_APPROVE_RETRIES
         self._max_outer_cycles = _DEFAULT_UPI_MAX_OUTER_CYCLES
         self._plus_check_delay = _DEFAULT_UPI_PLUS_CHECK_DELAY
+        self._max_live_qr = _DEFAULT_UPI_MAX_LIVE_QR
         self._tasks: dict[str, asyncio.Task] = {}
         self._plus_check_tasks: dict[str, asyncio.Task] = {}
         self._job_queue: asyncio.Queue[str] = asyncio.Queue()
         self._workers: list[asyncio.Task] = []
         self._worker_started = False
         self._shutting_down: bool = False
+        # ── Per-group live-QR gate (rolling window) ──────────────────────
+        # live count mỗi worker group; slot keyed slot-id = "<job_id>:<msg_id>"
+        # (1 job re-runnable phát nhiều QR → key job_id sẽ collide). Condition
+        # lazy-init trong async context (manager khởi tạo ngoài loop).
+        self._live_qr_by_group: dict[str, int] = {}
+        self._qr_slots: dict[str, tuple[str, str]] = {}  # slot_id -> (job_id, group)
+        self._qr_expiry_tasks: dict[str, asyncio.Task] = {}  # slot_id -> timer
+        self._qr_slot_cond: asyncio.Condition | None = None
+        self._gate_waiters: int = 0
+        # ── Per-group batch counter (Plus/Expired/Error) ─────────────────
+        # In-memory, không persist. Đếm theo account (job), dedupe job_id.
+        self._batch_stats: dict[str, dict[str, int]] = {}    # group → {plus,expired,error}
+        self._job_outcome: dict[str, tuple[str, str]] = {}   # job_id → (group, outcome)
+        self._batch_epoch: int = 0                           # tăng mỗi reset
+        # Tally message per worker group (P2): 1 message/group/batch, edit-in-place.
+        self._tally_msg_id: dict[str, int] = {}              # group → message_id
+        self._tally_locks: dict[str, asyncio.Lock] = {}      # group → lock (serialize)
+        self._tally_tasks: set[asyncio.Task] = set()         # giữ ref chống GC
 
     # ── Properties ──────────────────────────────────────────────────────
     @property
@@ -4075,6 +4111,15 @@ class UpiJobManager:
             raise ValueError("plus_check_delay phải trong [0, 3600]")
         self._plus_check_delay = int(seconds)
 
+    @property
+    def max_live_qr(self) -> int:
+        return self._max_live_qr
+
+    def set_max_live_qr(self, n: int) -> None:
+        if n < 0 or n > 50:
+            raise ValueError("max_live_qr phải trong [0, 50]")
+        self._max_live_qr = n
+
     def apply_settings(self, settings: dict) -> None:
         """Hydrate fields từ settings dict (startup boot)."""
         _hydrate_proxy_pool_from_settings(settings)
@@ -4098,6 +4143,243 @@ class UpiJobManager:
             val = int(settings["upi.plus_check_delay"])
             if 0 <= val <= 3600:
                 self._plus_check_delay = val
+        if "upi.max_live_qr" in settings:
+            val = int(settings["upi.max_live_qr"])
+            if 0 <= val <= 50:
+                self._max_live_qr = val
+
+    # ── Per-group live-QR gate (rolling window) ─────────────────────────
+    def _get_slot_cond(self) -> asyncio.Condition:
+        """Lazy-init Condition trong running loop (manager tạo ngoài loop)."""
+        if self._qr_slot_cond is None:
+            self._qr_slot_cond = asyncio.Condition()
+        return self._qr_slot_cond
+
+    def _worker_groups(self) -> list[str]:
+        from .telegram_notifier import get_telegram_notifier
+        return get_telegram_notifier().worker_chat_ids
+
+    def _is_valid_expiry(self, expires_at: Any) -> bool:
+        now = time.time()
+        return (
+            isinstance(expires_at, (int, float))
+            and now <= expires_at <= now + 86400
+        )
+
+    async def _await_qr_slot(self) -> None:
+        """Gate đầu worker loop: block job mới khi mọi group đầy (Option A).
+
+        No-op khi gate tắt (max_live_qr==0) hoặc không có worker group. Block khi
+        ``sum(live) >= capacity`` (capacity = #group × max_live_qr); unblock khi
+        QR hết hạn nhả slot. Đếm-ở-đầu: job park ở đây CHƯA probe.
+        """
+        if self._max_live_qr == 0:
+            return
+        cond = self._get_slot_cond()
+        async with cond:
+            while True:
+                groups = self._worker_groups()
+                if not groups:
+                    return
+                capacity = len(groups) * self._max_live_qr
+                live_total = sum(self._live_qr_by_group.get(g, 0) for g in groups)
+                if live_total < capacity:
+                    return
+                self._gate_waiters += 1
+                self._broadcast_gate()
+                try:
+                    await cond.wait()
+                finally:
+                    self._gate_waiters -= 1
+
+    def _pick_group(self) -> str | None:
+        """Chọn worker group least-loaded để gửi QR (cân bằng tải).
+
+        None khi gate tắt hoặc 0 group → notifier fallback worker[0], không đếm.
+        LUÔN trả 1 group khi bật & có group — kể cả khi mọi group đầy do
+        overshoot; gate đầu loop là chốt chặn duy nhất, _pick_group chỉ cân bằng.
+        """
+        if self._max_live_qr == 0:
+            return None
+        groups = self._worker_groups()
+        if not groups:
+            return None
+        return min(groups, key=lambda g: self._live_qr_by_group.get(g, 0))
+
+    async def _acquire_qr_slot(self, job: UpiJob, group: str, message_id: int) -> None:
+        """Chiếm 1 slot live-QR sau khi gửi QR OK (dưới cond lock — chống lost-wakeup)."""
+        slot_id = f"{job.id}:{message_id}"
+        cond = self._get_slot_cond()
+        async with cond:
+            self._qr_slots[slot_id] = (job.id, group)
+            self._live_qr_by_group[group] = self._live_qr_by_group.get(group, 0) + 1
+        job._tg_worker_chat_id = group
+        self._schedule_qr_expiry(job, group, message_id)
+        self._broadcast_gate()
+
+    def _schedule_qr_expiry(self, job: UpiJob, group: str, message_id: int) -> None:
+        """Timer nhả slot khi QR hết hạn (anchor qr_expires_at, clamp trần)."""
+        slot_id = f"{job.id}:{message_id}"
+        now = time.time()
+        expires_at = job.qr_expires_at
+        if self._is_valid_expiry(expires_at):
+            delay = min(max(0.0, float(expires_at) - now), float(_QR_SLOT_MAX_SLEEP))
+        else:
+            delay = float(_QR_SLOT_MAX_SLEEP)
+        task = asyncio.create_task(self._expire_slot(slot_id, delay))
+        self._qr_expiry_tasks[slot_id] = task
+
+    async def _expire_slot(self, slot_id: str, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        await self._release_slot(slot_id)
+
+    def _decrement_live(self, group: str) -> None:
+        cur = self._live_qr_by_group.get(group, 0)
+        self._live_qr_by_group[group] = max(0, cur - 1)
+
+    async def _release_slot(self, slot_id: str) -> None:
+        """Nhả 1 slot theo slot-id (idempotent). Wake gate waiters + broadcast."""
+        entry = self._qr_slots.pop(slot_id, None)
+        self._qr_expiry_tasks.pop(slot_id, None)
+        if entry is None:
+            return
+        _, group = entry
+        self._decrement_live(group)
+        cond = self._get_slot_cond()
+        async with cond:
+            cond.notify_all()
+        self._broadcast_gate()
+
+    def _release_job_slot(self, job_id: str) -> None:
+        """Nhả MỌI slot của job_id (cleanup cancel/delete/clear). Sync-safe."""
+        slot_ids = [sid for sid, (jid, _) in self._qr_slots.items() if jid == job_id]
+        for sid in slot_ids:
+            entry = self._qr_slots.pop(sid, None)
+            task = self._qr_expiry_tasks.pop(sid, None)
+            if task and not task.done():
+                task.cancel()
+            if entry:
+                self._decrement_live(entry[1])
+        if slot_ids:
+            self._schedule_notify_waiters()
+
+    def _schedule_notify_waiters(self) -> None:
+        """Wake gate waiters từ sync context (cleanup). Fallback broadcast khi no-loop."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._broadcast_gate()
+            return
+        asyncio.create_task(self._notify_slot_waiters())
+
+    async def _notify_slot_waiters(self) -> None:
+        cond = self._get_slot_cond()
+        async with cond:
+            cond.notify_all()
+        self._broadcast_gate()
+
+    def _cancel_all_qr_expiry(self) -> None:
+        """Hủy mọi expiry timer + reset counter (stop_all/shutdown)."""
+        for task in list(self._qr_expiry_tasks.values()):
+            if task and not task.done():
+                task.cancel()
+        self._qr_expiry_tasks.clear()
+        self._qr_slots.clear()
+        self._live_qr_by_group.clear()
+
+    # ── Per-group batch counter ─────────────────────────────────────────
+    def _record_batch_outcome(
+        self, group: str | None, job_id: str, outcome: str, epoch: int
+    ) -> str | None:
+        """Ghi nhận outcome final của 1 account vào counter group.
+
+        SYNC + loop-agnostic (không schedule task ở đây — caller async lo tally).
+        Dedupe job_id: chuyển trạng thái → trừ bucket cũ + cộng bucket mới.
+        Bỏ qua outcome có epoch != epoch hiện tại (late-outcome batch đã reset).
+        Trả group đã credit (cho caller schedule tally) hoặc None nếu bỏ qua.
+        """
+        if outcome not in ("plus", "expired", "error"):
+            return None
+        if epoch != self._batch_epoch:
+            return None
+        groups = self._worker_groups()
+        g = group or (groups[0] if groups else "_")
+        prev = self._job_outcome.get(job_id)
+        if prev:
+            pg, po = prev
+            bucket = self._batch_stats.get(pg)
+            if bucket and bucket.get(po, 0) > 0:
+                bucket[po] -= 1
+        self._batch_stats.setdefault(g, {"plus": 0, "expired": 0, "error": 0})[outcome] += 1
+        self._job_outcome[job_id] = (g, outcome)
+        self._broadcast_gate()
+        return g
+
+    def _reset_batch_stats(self) -> None:
+        """Reset counter cho mẻ mới — lifecycle-driven (add_jobs idle/stop_all/clear).
+
+        Tăng epoch → vô hiệu hóa mọi outcome đang treo của batch cũ. Quên tally
+        message id → mẻ sau gửi message mới thay vì edit message cũ.
+        """
+        self._batch_epoch += 1
+        self._batch_stats.clear()
+        self._job_outcome.clear()
+        self._tally_msg_id.clear()
+        self._broadcast_gate()
+
+    async def _push_group_tally(self, group: str) -> None:
+        """Gửi/cập nhật tally message của 1 worker group (best-effort, không raise).
+
+        Per-group asyncio.Lock serialize read-modify-write → 1 message/group/batch
+        (chống 2 outcome đồng thời sinh 2 message spam).
+        """
+        from .telegram_notifier import get_telegram_notifier
+
+        notifier = get_telegram_notifier()
+        if not notifier.enabled:
+            return
+        lock = self._tally_locks.setdefault(group, asyncio.Lock())
+        async with lock:
+            stats = self._batch_stats.get(group)
+            if not stats:
+                return
+            mid = self._tally_msg_id.get(group)
+            try:
+                new_mid = await notifier.update_group_tally(group, stats, message_id=mid)
+            except Exception:  # noqa: BLE001 — best-effort, không vỡ flow plus-check
+                return
+            if new_mid:
+                self._tally_msg_id[group] = new_mid
+
+    def _broadcast_gate(self) -> None:
+        groups = self._worker_groups()
+        n = self._max_live_qr
+        capacity = len(groups) * n
+        live_total = sum(self._live_qr_by_group.get(g, 0) for g in groups)
+
+        def _st(g: str) -> dict[str, int]:
+            return self._batch_stats.get(g, {"plus": 0, "expired": 0, "error": 0})
+
+        self._broadcast({
+            "type": "gate",
+            "max_live_qr": n,
+            "groups": [
+                {"chat_id": g, "live": self._live_qr_by_group.get(g, 0), "limit": n,
+                 "plus": _st(g)["plus"], "expired": _st(g)["expired"], "error": _st(g)["error"]}
+                for g in groups
+            ],
+            "capacity": capacity,
+            "live_total": live_total,
+            # Total CHỈ qua group hiện tại — orphan stats (group bị xóa khỏi config
+            # mid-batch) không cộng vào total → total luôn khớp hàng hiển thị.
+            "plus_total": sum(_st(g)["plus"] for g in groups),
+            "expired_total": sum(_st(g)["expired"] for g in groups),
+            "error_total": sum(_st(g)["error"] for g in groups),
+            "waiting": self._gate_waiters,
+        })
 
     # ── SSE broadcast ───────────────────────────────────────────────────
     def _broadcast(self, event: dict[str, Any]) -> None:
@@ -4134,6 +4416,14 @@ class UpiJobManager:
                 job = self.jobs.get(job_id)
                 if job is None or job.status != "queued":
                     continue
+                # Gate đếm-ở-đầu: block trước probe khi mọi worker group đầy.
+                # Nếu worker bị cancel lúc đang park (scale-down/shutdown), trả
+                # job lại queue để không mất.
+                try:
+                    await self._await_qr_slot()
+                except asyncio.CancelledError:
+                    self._job_queue.put_nowait(job_id)
+                    raise
                 inner = asyncio.create_task(self._run_job(job))
                 self._tasks[job_id] = inner
                 try:
@@ -4152,6 +4442,10 @@ class UpiJobManager:
 
     # ── Public CRUD ─────────────────────────────────────────────────────
     def add_jobs(self, combos: list[str]) -> list[UpiJob]:
+        # Mẻ mới khi queue idle (mọi job hiện có đã terminal) → reset counter.
+        # Dict rỗng → all() True (vô hại). Job non-terminal còn chạy → cùng batch.
+        if all(j.status in _TERMINAL_UPI for j in self.jobs.values()):
+            self._reset_batch_stats()
         existing_emails = {j.email.lower() for j in self.jobs.values() if j.status != "cancelled"}
         out: list[UpiJob] = []
         for raw in combos:
@@ -4278,6 +4572,8 @@ class UpiJobManager:
 
     async def stop_all(self) -> int:
         self._cancel_all_plus_checks()
+        self._cancel_all_qr_expiry()
+        self._reset_batch_stats()
         while not self._job_queue.empty():
             try:
                 self._job_queue.get_nowait()
@@ -4298,6 +4594,7 @@ class UpiJobManager:
     def shutdown(self) -> None:
         self._shutting_down = True
         self._cancel_all_plus_checks()
+        self._cancel_all_qr_expiry()
         for w in self._workers:
             if not w.done():
                 w.cancel()
@@ -4309,6 +4606,7 @@ class UpiJobManager:
             job = self.jobs.get(jid)
             if job and job.status in ("success", "error"):
                 self._cancel_plus_check(jid)
+                self._release_job_slot(jid)
                 # Cleanup QR file để không tích tụ.
                 if job.qr_path:
                     try:
@@ -4319,6 +4617,7 @@ class UpiJobManager:
                 self.order.remove(jid)
                 self._tasks.pop(jid, None)
                 removed += 1
+        self._reset_batch_stats()
         if removed:
             self._broadcast({"type": "clear_finished", "removed": removed})
         return removed
@@ -4328,6 +4627,7 @@ class UpiJobManager:
         if job is None:
             return False
         self._cancel_plus_check(job_id)
+        self._release_job_slot(job_id)
         task = self._tasks.get(job_id)
         if task and not task.done():
             task.cancel()
@@ -4511,6 +4811,10 @@ class UpiJobManager:
         job._access_token = None
         job._session_cookies = None
         job._tg_worker_msg_id = None
+        # KHÔNG release slot QR cũ ở đây: QR cũ vẫn sống trong group tới expiry
+        # riêng. Slot keyed slot-id (job_id:msg_id) nên run mới sinh slot mới,
+        # không double-count.
+        job._tg_worker_chat_id = None
         job.plan_check = None
         retry_line = f"[{datetime.now():%H:%M:%S}] -- retry --"
         job.log_lines.append(retry_line)
@@ -4541,6 +4845,7 @@ class UpiJobManager:
             self._run_plus_check(
                 job.id,
                 job._tg_worker_msg_id,
+                job._tg_worker_chat_id,
                 job.email,
                 job.password,
                 job.secret,
@@ -4606,6 +4911,7 @@ class UpiJobManager:
         self,
         job_id: str,
         message_id: int,
+        worker_chat_id: str | None,
         email: str,
         password: str,
         secret: str | None,
@@ -4626,12 +4932,22 @@ class UpiJobManager:
             if self.jobs.get(job_id) is not job:
                 return
 
+            # Counter per-group + tally (async caller schedule — sync record
+            # không gọi create_task). Hook SAU retry để tránh đếm error→plus.
+            credited = self._record_batch_outcome(
+                job._tg_attrib_chat_id, job_id, outcome, job._batch_epoch
+            )
+            if credited:
+                await self._push_group_tally(credited)
+
             from .telegram_notifier import get_telegram_notifier
 
             notifier = get_telegram_notifier()
             log = lambda msg: self._job_log(job, msg)
             try:
-                await notifier.tag_worker_qr(message_id, outcome, log=log)
+                await notifier.tag_worker_qr(
+                    message_id, outcome, chat_id=worker_chat_id, log=log
+                )
             except Exception as exc:  # noqa: BLE001
                 self._job_log(
                     job,
@@ -4677,14 +4993,26 @@ class UpiJobManager:
             self._job_log(job, "[tg]   skip            —  bot_token/chat_id chưa cấu hình (Settings → Telegram)")
             return
         try:
+            # Pick group least-loaded (None = gate tắt → notifier fallback worker[0]).
+            group = self._pick_group()
             message_id = await notifier.notify_upi_qr(
                 email=job.email,
                 qr_path=job.qr_path,
                 qr_expires_at=job.qr_expires_at,
+                chat_id=group,
                 log=lambda msg: self._job_log(job, msg),
             )
             job._tg_worker_msg_id = message_id
             if message_id is not None:
+                # Attribution single-source: target THỰC notifier gửi tới
+                # (group hoặc worker[0] khi fallback) + epoch batch hiện tại.
+                groups = self._worker_groups()
+                job._tg_attrib_chat_id = group or (groups[0] if groups else None)
+                job._batch_epoch = self._batch_epoch
+                # Chiếm slot chỉ khi gửi đúng 1 group + có qr_expires_at hợp lệ.
+                # qr_expires_at None / group None → gửi nhưng không đếm slot.
+                if group is not None and self._is_valid_expiry(job.qr_expires_at):
+                    await self._acquire_qr_slot(job, group, message_id)
                 self._schedule_plus_check(job)
                 self._broadcast_job(job)
         except TelegramNotifyError as exc:

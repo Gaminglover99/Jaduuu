@@ -72,7 +72,9 @@ _EXACT_KEYS: frozenset[str] = frozenset([
     "autoreg.logs_url", "autoreg.api_key",
     "upi.max_concurrent", "upi.job_timeout", "upi.approve_retries",
     "upi.max_outer_cycles", "upi.notify_enabled", "upi.plus_check_delay",
+    "upi.max_live_qr",
     "telegram.bot_token", "telegram.chat_id", "telegram.admin_chat_id",
+    "telegram.worker_chat_ids",
     "ui.active_tab", "ui.link_mode",
     "web.auth_token",
 ])
@@ -446,6 +448,17 @@ def _validate_type_constraint(key: str, value: Any) -> None:
             )
         return
 
+    if key == "upi.max_live_qr":
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise RepositoryError(
+                "set", TypeError(f"{key}: must be int, got {type(value).__name__}")
+            )
+        if not (0 <= value <= 50):
+            raise RepositoryError(
+                "set", ValueError(f"{key}: must be in [0, 50], got {value}")
+            )
+        return
+
     # --- telegram namespace ---
     if key == "telegram.bot_token":
         if value is not None and not isinstance(value, str):
@@ -467,6 +480,32 @@ def _validate_type_constraint(key: str, value: Any) -> None:
             raise RepositoryError(
                 "set", ValueError(f"{key}: len must be <= 64, got {len(value)}")
             )
+        return
+
+    if key == "telegram.worker_chat_ids":
+        # None = chưa cấu hình (fallback legacy chat_id). Nếu có giá trị phải là
+        # list str ngắn; cap độ dài để capacity (len × max_live_qr) không nổ.
+        if value is None:
+            return
+        if not isinstance(value, list):
+            raise RepositoryError(
+                "set", TypeError(f"{key}: must be list or null, got {type(value).__name__}")
+            )
+        if len(value) > 20:
+            raise RepositoryError(
+                "set", ValueError(f"{key}: len must be <= 20, got {len(value)}")
+            )
+        for item in value:
+            if not isinstance(item, str):
+                raise RepositoryError(
+                    "set",
+                    TypeError(f"{key}: every element must be str, got {type(item).__name__}"),
+                )
+            if len(item) > 64:
+                raise RepositoryError(
+                    "set",
+                    ValueError(f"{key}: element len must be <= 64, got {len(item)}"),
+                )
         return
 
     # --- ui namespace ---
@@ -2558,31 +2597,72 @@ class SettingsRepository:
             return None
         return json.loads(row["value"])
 
+    def _resolve_worker_ids(
+        self,
+        pending: dict[str, Any],
+        conn: Any | None = None,
+    ) -> list[str]:
+        """Effective worker group ids (multi-group list ưu tiên, fallback legacy).
+
+        Ưu tiên ``telegram.worker_chat_ids`` (pending → DB), nếu absent dùng
+        legacy ``telegram.chat_id``. Clean + drop empty.
+        """
+        if "telegram.worker_chat_ids" in pending:
+            raw = pending["telegram.worker_chat_ids"]
+        else:
+            raw = self._read_setting_value("telegram.worker_chat_ids", conn)
+        if isinstance(raw, list):
+            ids = [_clean_chat_setting_value(x) for x in raw]
+            cleaned = [x for x in ids if x]
+            if cleaned:
+                return cleaned
+        # Fallback legacy single chat_id.
+        legacy = pending.get(
+            "telegram.chat_id",
+            self._read_setting_value("telegram.chat_id", conn),
+        )
+        legacy_clean = _clean_chat_setting_value(legacy)
+        return [legacy_clean] if legacy_clean else []
+
     def _validate_telegram_chat_separation(
         self,
         pending: dict[str, Any],
         *,
         conn: Any | None = None,
     ) -> None:
-        """Worker/admin Telegram groups must stay distinct for every write path."""
-        chat_keys = {"telegram.chat_id", "telegram.admin_chat_id"}
+        """Admin group phải khác MỌI worker group (list + legacy) ở mọi write path.
+
+        Invariant bảo mật: combo plaintext (admin group) không bao giờ lọt vào
+        worker group. Kiểm cả khi chỉ ghi admin đơn lẻ trong khi DB đã có worker
+        list trùng.
+        """
+        chat_keys = {
+            "telegram.chat_id",
+            "telegram.admin_chat_id",
+            "telegram.worker_chat_ids",
+        }
         if not chat_keys.intersection(pending):
             return
-        worker = pending.get(
+        # Forbidden set = mọi worker group hiệu dụng + legacy chat_id (vẫn là
+        # worker fallback tiềm năng khi list rỗng).
+        forbidden = set(self._resolve_worker_ids(pending, conn))
+        legacy = pending.get(
             "telegram.chat_id",
             self._read_setting_value("telegram.chat_id", conn),
         )
+        legacy_clean = _clean_chat_setting_value(legacy)
+        if legacy_clean:
+            forbidden.add(legacy_clean)
         admin = pending.get(
             "telegram.admin_chat_id",
             self._read_setting_value("telegram.admin_chat_id", conn),
         )
-        worker_chat = _clean_chat_setting_value(worker)
         admin_chat = _clean_chat_setting_value(admin)
-        if worker_chat and admin_chat and worker_chat == admin_chat:
+        if admin_chat and admin_chat in forbidden:
             raise RepositoryError(
                 "set",
                 ValueError(
-                    "telegram.admin_chat_id must differ from telegram.chat_id"
+                    "telegram.admin_chat_id must differ from every worker chat id"
                 ),
             )
 

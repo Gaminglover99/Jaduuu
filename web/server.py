@@ -148,6 +148,7 @@ async def on_startup():
         "approve_retries": um.approve_retries,
         "max_outer_cycles": um.max_outer_cycles,
         "plus_check_delay": um.plus_check_delay,
+        "max_live_qr": um.max_live_qr,
         "jobs": um.list_jobs(),
     }])
 
@@ -1660,12 +1661,14 @@ class SetUpiConfigRequest(BaseModel):
     approve_retries: int | None = Field(default=None, ge=1, le=2000)
     max_outer_cycles: int | None = Field(default=None, ge=1, le=5)
     plus_check_delay: int | None = Field(default=None, ge=0, le=3600)
+    max_live_qr: int | None = Field(default=None, ge=0, le=50)
     notify_enabled: bool | None = Field(default=None)
 
 
 class SetTelegramConfigRequest(BaseModel):
     bot_token: str | None = Field(default=None, max_length=200)
     chat_id: str | None = Field(default=None, max_length=64)
+    worker_chat_ids: list[str] | None = Field(default=None, max_length=20)
     admin_chat_id: str | None = Field(default=None, max_length=64)
 
 
@@ -1678,6 +1681,7 @@ async def list_upi_jobs() -> JSONResponse:
         "approve_retries": um.approve_retries,
         "max_outer_cycles": um.max_outer_cycles,
         "plus_check_delay": um.plus_check_delay,
+        "max_live_qr": um.max_live_qr,
         "jobs": um.list_jobs(),
     })
 
@@ -1810,6 +1814,7 @@ async def get_upi_config() -> JSONResponse:
         "approve_retries": um.approve_retries,
         "max_outer_cycles": um.max_outer_cycles,
         "plus_check_delay": um.plus_check_delay,
+        "max_live_qr": um.max_live_qr,
         "notify_enabled": get_telegram_notifier().enabled,
     })
 
@@ -1849,6 +1854,13 @@ async def set_upi_config(payload: SetUpiConfigRequest) -> JSONResponse:
             settings_writes["upi.plus_check_delay"] = payload.plus_check_delay
         except ValueError as exc:
             raise HTTPException(400, str(exc))
+    if payload.max_live_qr is not None:
+        try:
+            um.set_max_live_qr(payload.max_live_qr)
+            settings_writes["upi.max_live_qr"] = payload.max_live_qr
+            um._broadcast_gate()  # đẩy metrics mới (limit/capacity) cho UI
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
     if payload.notify_enabled is not None:
         get_telegram_notifier().set_enabled(payload.notify_enabled)
         settings_writes["upi.notify_enabled"] = payload.notify_enabled
@@ -1865,6 +1877,7 @@ async def set_upi_config(payload: SetUpiConfigRequest) -> JSONResponse:
         "approve_retries": um.approve_retries,
         "max_outer_cycles": um.max_outer_cycles,
         "plus_check_delay": um.plus_check_delay,
+        "max_live_qr": um.max_live_qr,
         "notify_enabled": get_telegram_notifier().enabled,
     })
 
@@ -1877,10 +1890,27 @@ async def get_telegram_config() -> JSONResponse:
     return JSONResponse({
         "bot_token": n.bot_token or "",
         "chat_id": n.chat_id or "",
+        "worker_chat_ids": n.worker_chat_ids,
         "admin_chat_id": n.admin_chat_id or "",
         "configured": n.configured,
         "notify_enabled": n.enabled,
     })
+
+
+# In-flight guard: chống double-click → 2 getUpdates đồng thời (lần 2 nhận
+# updates đã consumed → empty bị hiểu nhầm "không có nhóm").
+_discover_lock = asyncio.Lock()
+
+
+@app.get("/api/telegram/discover-chats")
+async def discover_telegram_chats() -> JSONResponse:
+    """Quét nhóm bot thấy được qua getUpdates (auth qua auth_middleware /api/*)."""
+    from .telegram_notifier import get_telegram_notifier
+
+    if _discover_lock.locked():
+        return JSONResponse({"chats": [], "warning": "scan_in_progress"})
+    async with _discover_lock:
+        return JSONResponse(await get_telegram_notifier().discover_chats())
 
 
 @app.post("/api/telegram/config")
@@ -1899,20 +1929,39 @@ async def set_telegram_config(payload: SetTelegramConfigRequest) -> JSONResponse
     )
     bot_token = (payload.bot_token or "").strip() or None
     chat_id = (payload.chat_id or "").strip() or None
+    # Resolve worker groups (multi-group list ưu tiên). Client mới gửi textarea →
+    # worker_chat_ids; legacy có thể gửi chat_id đơn; nếu không gửi gì giữ DB cũ.
+    if payload.worker_chat_ids is not None:
+        worker_chat_ids = [s.strip() for s in payload.worker_chat_ids if s and s.strip()]
+    elif chat_id:
+        worker_chat_ids = [chat_id]
+    else:
+        existing = repo.get("telegram.worker_chat_ids")
+        if isinstance(existing, list):
+            worker_chat_ids = existing
+        else:
+            legacy = repo.get("telegram.chat_id")
+            worker_chat_ids = [legacy] if legacy else []
+    # Dedup worker groups — id trùng phồng capacity gate (#group × max_live_qr).
+    worker_chat_ids = list(dict.fromkeys(worker_chat_ids))
     admin_provided = "admin_chat_id" in provided
     if admin_provided:
         admin_chat_id = (payload.admin_chat_id or "").strip() or None
     else:
         admin_chat_id = repo.get("telegram.admin_chat_id")
         admin_chat_id = (admin_chat_id or "").strip() or None
-    if chat_id and admin_chat_id and chat_id == admin_chat_id:
+    # Invariant bảo mật: admin group phải khác MỌI worker group (combo plaintext
+    # không lọt vào worker).
+    if admin_chat_id and admin_chat_id in worker_chat_ids:
         raise HTTPException(
             400,
-            "admin_chat_id trùng chat_id (worker) — phải là 2 nhóm khác nhau",
+            "admin_chat_id trùng 1 worker chat id — admin phải là nhóm khác mọi worker",
         )
     settings_writes: dict[str, Any] = {
         "telegram.bot_token": bot_token,
-        "telegram.chat_id": chat_id,
+        "telegram.worker_chat_ids": worker_chat_ids,
+        # Giữ telegram.chat_id = worker[0] để code đọc đơn (debug/resend/test) vẫn chạy.
+        "telegram.chat_id": worker_chat_ids[0] if worker_chat_ids else None,
     }
     if admin_provided:
         settings_writes["telegram.admin_chat_id"] = admin_chat_id
@@ -1921,7 +1970,7 @@ async def set_telegram_config(payload: SetTelegramConfigRequest) -> JSONResponse
     except Exception as exc:  # noqa: BLE001
         _log.warning("Telegram config write-through failed: %s", exc)
         raise HTTPException(500, f"persist telegram config failed: {exc}") from exc
-    n.set_credentials(bot_token, chat_id, admin_chat_id)
+    n.set_credentials(bot_token, worker_chat_ids, admin_chat_id)
     return JSONResponse({"configured": n.configured})
 
 
@@ -1933,10 +1982,10 @@ async def test_telegram() -> JSONResponse:
     if not n.configured:
         raise HTTPException(400, "bot_token/chat_id chưa cấu hình")
     try:
-        await n.send_test()
+        result = await n.send_test()
     except TelegramNotifyError as exc:
         raise HTTPException(400, str(exc))
-    return JSONResponse({"ok": True})
+    return JSONResponse({"ok": True, **result})
 
 
 @app.get("/api/telegram/debug")

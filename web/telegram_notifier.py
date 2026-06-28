@@ -104,18 +104,44 @@ class TelegramNotifier:
     def __init__(self) -> None:
         self._enabled: bool = False
         self._bot_token: str | None = None
-        self._chat_id: str | None = None
+        # Danh sách worker group (multi-group). Phần tử [0] đóng vai trò chat_id
+        # legacy cho code đọc đơn (send_test, debug endpoint, resend).
+        self._worker_chat_ids: list[str] = []
         self._admin_chat_id: str | None = None
+
+    @staticmethod
+    def _clean_worker_ids(ids: Any) -> list[str]:
+        """Clean list chat id: strip, drop empty/non-str."""
+        if not isinstance(ids, (list, tuple)):
+            return []
+        out: list[str] = []
+        for x in ids:
+            cleaned = _clean_config_value(x)
+            if cleaned:
+                out.append(cleaned)
+        return out
 
     # ── Config ──────────────────────────────────────────────────────────
     def apply_settings(self, settings: dict[str, Any]) -> None:
-        """Hydrate từ settings dict lúc startup. Chỉ set khi key có mặt."""
+        """Hydrate từ settings dict lúc startup. Chỉ set khi key có mặt.
+
+        Resolve-priority worker groups: ``telegram.worker_chat_ids`` (list mới)
+        thắng; nếu absent/empty → fallback ``telegram.chat_id`` legacy.
+        """
         if "upi.notify_enabled" in settings:
             self._enabled = bool(settings["upi.notify_enabled"])
         if "telegram.bot_token" in settings:
             self._bot_token = _clean_config_value(settings["telegram.bot_token"])
-        if "telegram.chat_id" in settings:
-            self._chat_id = _clean_config_value(settings["telegram.chat_id"])
+        worker_present = "telegram.worker_chat_ids" in settings
+        chat_present = "telegram.chat_id" in settings
+        if worker_present or chat_present:
+            ids = self._clean_worker_ids(settings.get("telegram.worker_chat_ids"))
+            if not ids:
+                legacy = _clean_config_value(settings.get("telegram.chat_id"))
+                if legacy:
+                    ids = [legacy]
+            if ids or worker_present:
+                self._worker_chat_ids = ids
         if "telegram.admin_chat_id" in settings:
             self._admin_chat_id = _clean_config_value(
                 settings["telegram.admin_chat_id"]
@@ -128,18 +154,34 @@ class TelegramNotifier:
     def set_credentials(
         self,
         bot_token: str | None,
-        chat_id: str | None,
+        worker_chat_ids: Any = None,
         admin_chat_id: object = _UNSET,
+        *,
+        chat_id: object = _UNSET,
     ) -> None:
+        """Set credentials live (không cần restart).
+
+        ``worker_chat_ids`` ưu tiên: list → multi-group; str → single legacy;
+        None → fallback ``chat_id`` kwarg (legacy caller) hoặc clear.
+        """
         self._bot_token = _clean_config_value(bot_token)
-        self._chat_id = _clean_config_value(chat_id)
+        if worker_chat_ids is None:
+            if chat_id is not _UNSET:
+                raw = [chat_id] if chat_id is not None else []
+            else:
+                raw = []
+        elif isinstance(worker_chat_ids, str):
+            raw = [worker_chat_ids]
+        else:
+            raw = list(worker_chat_ids)
+        self._worker_chat_ids = self._clean_worker_ids(raw)
         if admin_chat_id is not _UNSET:
             self._admin_chat_id = _clean_config_value(admin_chat_id)
         self._ensure_distinct_chats()
 
     def _ensure_distinct_chats(self) -> None:
-        """Fail-safe: never route admin combo to the worker group."""
-        if self._chat_id and self._admin_chat_id and self._chat_id == self._admin_chat_id:
+        """Fail-safe: never route admin combo to any worker group."""
+        if self._admin_chat_id and self._admin_chat_id in self._worker_chat_ids:
             self._admin_chat_id = None
 
     @property
@@ -148,7 +190,7 @@ class TelegramNotifier:
 
     @property
     def configured(self) -> bool:
-        return bool(self._bot_token and self._chat_id)
+        return bool(self._bot_token and self._worker_chat_ids)
 
     @property
     def bot_token(self) -> str | None:
@@ -156,7 +198,12 @@ class TelegramNotifier:
 
     @property
     def chat_id(self) -> str | None:
-        return self._chat_id
+        """Worker group đầu tiên (backward-compat cho caller đọc đơn)."""
+        return self._worker_chat_ids[0] if self._worker_chat_ids else None
+
+    @property
+    def worker_chat_ids(self) -> list[str]:
+        return list(self._worker_chat_ids)
 
     @property
     def admin_chat_id(self) -> str | None:
@@ -199,22 +246,39 @@ class TelegramNotifier:
             return await self._call(sess, "sendMessage", data=data)
 
     async def send_test(self, *, log: LogFn | None = None) -> dict[str, Any]:
-        """Gửi 1 tin test để verify token + chat_id."""
+        """Gửi 1 tin test vào MỌI worker group để verify token + từng chat_id."""
         if not self.configured:
             raise TelegramNotifyError("bot_token/chat_id chưa cấu hình")
 
-        text = (
-            "✅ <b>gpt_signup_hybrid</b> — Telegram đã kết nối.\n"
-            f"<i>{datetime.now(_TZ_VN).strftime(_TIME_FMT)} (VN)</i>"
-        )
-        payload = await self._send_message({
-            "chat_id": self._chat_id,
-            "text": text,
-            "parse_mode": "HTML",
-        })
-        if log:
-            log(_tg_line("test", "✓", "sendMessage OK"))
-        return payload
+        targets = self._worker_chat_ids
+        ts = datetime.now(_TZ_VN).strftime(_TIME_FMT)
+        total = len(targets)
+        results: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for idx, chat_id in enumerate(targets, start=1):
+            text = (
+                "✅ <b>gpt_signup_hybrid</b> — Telegram đã kết nối.\n"
+                f"Worker group {idx}/{total} (<code>{chat_id}</code>)\n"
+                f"<i>{ts} (VN)</i>"
+            )
+            try:
+                payload = await self._send_message({
+                    "chat_id": chat_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                })
+            except TelegramNotifyError as exc:
+                errors.append(f"group {idx} ({chat_id}): {exc}")
+                if log:
+                    log(_tg_line("test", "✗", f"group {idx}/{total} {chat_id}: {exc}"))
+                continue
+            results.append(payload)
+            if log:
+                log(_tg_line("test", "✓", f"group {idx}/{total} {chat_id} OK"))
+
+        if errors and not results:
+            raise TelegramNotifyError("; ".join(errors))
+        return {"sent": len(results), "total": total, "errors": errors}
 
     async def notify_upi_qr(
         self,
@@ -222,9 +286,12 @@ class TelegramNotifier:
         email: str,
         qr_path: str | None,
         qr_expires_at: int | None,
+        chat_id: str | None = None,
         log: LogFn | None = None,
     ) -> int | None:
-        """Gửi QR + caption vào worker group và trả Telegram message_id.
+        """Gửi QR + caption vào worker group được chỉ định, trả message_id.
+
+        ``chat_id`` None → gửi vào worker group đầu tiên (legacy/resend path).
 
         Returns:
             message_id nếu đã gửi; None nếu skip.
@@ -239,6 +306,10 @@ class TelegramNotifier:
             return None
         if not self.configured:
             _log(_tg_line("skip", "—", "chưa cấu hình bot_token/chat_id"))
+            return None
+        target = chat_id or self.chat_id
+        if not target:
+            _log(_tg_line("skip", "—", "không có worker group"))
             return None
         if not qr_path:
             _log(_tg_line("skip", "—", "job không có QR file"))
@@ -267,7 +338,7 @@ class TelegramNotifier:
         # Build multipart: tất cả text fields PHẢI gắn vào CurlMime cùng file
         # vì curl_cffi không cho dùng đồng thời data= + multipart=.
         mp = CurlMime()
-        mp.addpart(name="chat_id", data=str(self._chat_id).encode("utf-8"))
+        mp.addpart(name="chat_id", data=str(target).encode("utf-8"))
         mp.addpart(name="caption", data=caption.encode("utf-8"))
         mp.addpart(name="parse_mode", data=b"HTML")
         mp.addpart(
@@ -293,10 +364,15 @@ class TelegramNotifier:
         message_id: int | None,
         outcome: WorkerOutcome,
         *,
+        chat_id: str | None = None,
         log: LogFn | None = None,
     ) -> bool:
-        """Reply trạng thái Plus-check vào đúng QR message của worker."""
-        if not self.configured or message_id is None:
+        """Reply trạng thái Plus-check vào đúng QR message của worker group.
+
+        ``chat_id`` None → fallback worker group đầu tiên.
+        """
+        target = chat_id or self.chat_id
+        if not self.configured or message_id is None or not target:
             if log:
                 log(_tg_line("tag skip", "—", "worker chưa cấu hình/message_id trống"))
             return False
@@ -304,13 +380,100 @@ class TelegramNotifier:
             raise ValueError(f"outcome không hợp lệ: {outcome}")
 
         await self._send_message({
-            "chat_id": self._chat_id,
+            "chat_id": target,
             "text": _WORKER_OUTCOME_TEXT[outcome],
             "reply_to_message_id": message_id,
         })
         if log:
             log(_tg_line("tag worker", "✓", outcome))
         return True
+
+    async def update_group_tally(
+        self,
+        chat_id: str,
+        stats: dict[str, int],
+        *,
+        message_id: int | None = None,
+        log: LogFn | None = None,
+    ) -> int | None:
+        """Gửi (message_id=None) hoặc edit tally batch của 1 worker group.
+
+        Trả message_id hiện hành (None nếu fail). ``_call`` RAISES
+        ``TelegramNotifyError`` khi edit fail (message bị xóa tay / không sửa
+        được) → bắt try/except, gửi message mới thay thế.
+        """
+        from curl_cffi.requests import AsyncSession
+
+        text = (
+            f"📊 Batch: ✅ {stats.get('plus', 0)}  "
+            f"⌛ {stats.get('expired', 0)}  ❌ {stats.get('error', 0)}"
+        )
+        async with AsyncSession() as sess:
+            if message_id is None:
+                resp = await self._call(
+                    sess, "sendMessage", data={"chat_id": chat_id, "text": text}
+                )
+                return (resp.get("result") or {}).get("message_id")
+            try:
+                await self._call(
+                    sess,
+                    "editMessageText",
+                    data={"chat_id": chat_id, "message_id": message_id, "text": text},
+                )
+                return message_id
+            except TelegramNotifyError:
+                resp = await self._call(
+                    sess, "sendMessage", data={"chat_id": chat_id, "text": text}
+                )
+                return (resp.get("result") or {}).get("message_id")
+
+    async def discover_chats(self, *, log: LogFn | None = None) -> dict[str, Any]:
+        """One-shot quét nhóm bot thấy được qua getUpdates (best-effort).
+
+        Trả ``{chats: [{id, title, type}]}`` hoặc ``{chats: [], warning: code}``.
+        KHÔNG xác nhận offset (giữ updates cho consumer khác). webhook active →
+        warning (getUpdates xung đột webhook). ``_call`` raise → warning code cố
+        định (KHÔNG nội suy exc — chứa raw upstream payload có thể rò ra UI).
+        """
+        if not self._bot_token:
+            return {"chats": [], "warning": "no_token"}
+        from curl_cffi.requests import AsyncSession
+
+        try:
+            async with AsyncSession() as sess:
+                wh = await self._call(sess, "getWebhookInfo", data={})
+                if (wh.get("result") or {}).get("url"):
+                    return {"chats": [], "warning": "webhook_active"}
+                upd = await self._call(
+                    sess,
+                    "getUpdates",
+                    data={
+                        "allowed_updates": '["message","my_chat_member"]',
+                        "timeout": 0,
+                        "limit": 100,
+                    },
+                )
+        except TelegramNotifyError:
+            return {"chats": [], "warning": "api_error"}
+
+        seen: dict[str, dict[str, str]] = {}
+        for u in upd.get("result", []):
+            if not isinstance(u, dict):
+                continue
+            chat = None
+            for v in u.values():
+                if isinstance(v, dict) and isinstance(v.get("chat"), dict):
+                    chat = v["chat"]
+                    break
+            if not chat or chat.get("type") not in ("group", "supergroup", "channel"):
+                continue
+            cid = str(chat["id"])
+            # Defense-in-depth: strip control chars + clamp len. Escape thật ở UI
+            # bằng textContent (title do người tạo group đặt — attacker-controlled).
+            raw_title = chat.get("title") or cid
+            title = str(raw_title).replace("\n", " ").replace("\r", " ")[:128]
+            seen[cid] = {"id": cid, "title": title, "type": chat["type"]}
+        return {"chats": list(seen.values())}
 
     async def notify_admin_combo(
         self,
