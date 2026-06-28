@@ -263,15 +263,23 @@ class _FakeNotifier:
     def __init__(self, *, fail_tag: bool = False) -> None:
         self.tags: list[tuple[int, str]] = []
         self.combos: list[tuple[str, str, str | None]] = []
+        self.tallies: list[tuple[str, dict]] = []
         self.fail_tag = fail_tag
+        # Manager đọc các thuộc tính này trong plus-check (counter + tally).
+        self.enabled = True
+        self.worker_chat_ids: list[str] = []
 
-    async def tag_worker_qr(self, message_id, outcome, *, log=None):
+    async def tag_worker_qr(self, message_id, outcome, *, chat_id=None, log=None):
         if self.fail_tag:
             raise RuntimeError("tag down")
         self.tags.append((message_id, outcome))
 
     async def notify_admin_combo(self, email, password, secret, *, log=None):
         self.combos.append((email, password, secret))
+
+    async def update_group_tally(self, chat_id, stats, *, message_id=None, log=None):
+        self.tallies.append((chat_id, dict(stats)))
+        return message_id or 1
 
 
 _DEFAULT_EXPIRY = object()
@@ -586,7 +594,8 @@ async def t10_server_preserves_admin_and_persists_first() -> None:
         )
         await server.set_telegram_config(payload)
         assert repo.values["telegram.admin_chat_id"] == "-100admin"
-        assert notifier.calls == [("123:ABC", "-100worker", "-100admin")]
+        # Multi-group: server truyền worker_chat_ids list (chat_id legacy → [chat_id]).
+        assert notifier.calls == [("123:ABC", ["-100worker"], "-100admin")]
 
         failing_notifier = FakeNotifier()
         failing_repo = FailingRepo()

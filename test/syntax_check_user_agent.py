@@ -105,10 +105,10 @@ def step_import_modules() -> None:
 
 def step_constant_consistency() -> None:
     _log("[STEP]", "TC-03 — constant đồng bộ Chrome major")
-    from gpt_signup_hybrid_new import user_agent_profile as uap
-    from gpt_signup_hybrid_new import request_phase as rp
-    from gpt_signup_hybrid_new import sentinel_pow as sp
-    from gpt_signup_hybrid_new import models as md
+    uap = importlib.import_module(f"{PACKAGE_NAME}.user_agent_profile")
+    rp = importlib.import_module(f"{PACKAGE_NAME}.request_phase")
+    sp = importlib.import_module(f"{PACKAGE_NAME}.sentinel_pow")
+    md = importlib.import_module(f"{PACKAGE_NAME}.models")
 
     major = uap.CHROME_MAJOR
 
@@ -188,7 +188,7 @@ def step_curl_cffi_support() -> None:
         sys.exit(1)
 
     available = {b.value for b in BrowserType}
-    from gpt_signup_hybrid_new import user_agent_profile as uap
+    uap = importlib.import_module(f"{PACKAGE_NAME}.user_agent_profile")
     candidates = list(uap.CURL_IMPERSONATE_CANDIDATES)
     missing = [c for c in candidates if c not in available]
     if missing:
@@ -202,7 +202,7 @@ def step_curl_cffi_support() -> None:
 
 def step_sentinel_payload() -> None:
     _log("[STEP]", "TC-05 — sentinel_navigator_payload chứa user_agent + Client Hints")
-    from gpt_signup_hybrid_new import user_agent_profile as uap
+    uap = importlib.import_module(f"{PACKAGE_NAME}.user_agent_profile")
     p = uap.sentinel_navigator_payload()
     required = {
         "user_agent", "language", "languages", "hardware_concurrency",
@@ -234,7 +234,7 @@ def step_sentinel_payload() -> None:
 
 def step_sec_ch_ua_brand_parse() -> None:
     _log("[STEP]", "TC-07 — _parse_brands_from_sec_ch_ua round-trip")
-    from gpt_signup_hybrid_new import user_agent_profile as uap
+    uap = importlib.import_module(f"{PACKAGE_NAME}.user_agent_profile")
 
     parsed = uap._parse_brands_from_sec_ch_ua(uap.SEC_CH_UA)
     if len(parsed) != 3:
