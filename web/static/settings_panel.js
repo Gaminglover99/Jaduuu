@@ -79,12 +79,15 @@
     );
     // Telegram section
     dom.tgBotToken = $("telegram-bot-token");
-    dom.tgChatId = $("telegram-chat-id");
+    dom.tgWorkerChatIds = $("telegram-worker-chat-ids");
+    dom.tgWorkerCount = $("telegram-worker-count");
     dom.tgAdminChatId = $("tg-admin-chat-id");
     dom.tgSave = $("telegram-save");
     dom.tgTest = $("telegram-test");
     dom.tgStatus = $("telegram-status");
     dom.tgBadge = $("telegram-status-badge");
+    dom.tgDiscover = $("telegram-discover");
+    dom.tgDiscoverList = $("telegram-discover-list");
   }
 
   // ── Sidebar section switching ────────────────────────────────────────────
@@ -318,12 +321,37 @@
     dom.tgBadge.className = "badge " + (configured ? "badge-success" : "badge-muted");
   }
 
+  function parseWorkerChatIds() {
+    // Textarea nhiều dòng → list, trim từng dòng, bỏ dòng rỗng.
+    return dom.tgWorkerChatIds.value
+      .split("\n")
+      .map(function (s) { return s.trim(); })
+      .filter(Boolean);
+  }
+
+  function updateWorkerCount() {
+    if (!dom.tgWorkerCount) return;
+    dom.tgWorkerCount.textContent = parseWorkerChatIds().length + " nhóm";
+  }
+
   function telegramConfigPayload() {
+    // Không gửi chat_id từ client — server tự set telegram.chat_id = worker[0].
     return {
       bot_token: dom.tgBotToken.value.trim(),
-      chat_id: dom.tgChatId.value.trim(),
+      worker_chat_ids: parseWorkerChatIds(),
       admin_chat_id: dom.tgAdminChatId.value.trim(),
     };
+  }
+
+  // Snapshot config đã persist (load/save) — formDirty so sánh với form hiện tại.
+  function snapshotTelegram() {
+    return JSON.stringify(telegramConfigPayload());
+  }
+
+  function formDirty() {
+    // Chưa từng load/save (saved=null) → coi như dirty (bắt Save để token applied
+    // server-side trước khi quét). Khác snapshot → dirty.
+    return tgState.saved == null || snapshotTelegram() !== tgState.saved;
   }
 
   function loadTelegram() {
@@ -331,10 +359,14 @@
     return api("/api/telegram/config")
       .then(function (data) {
         dom.tgBotToken.value = data.bot_token || "";
-        dom.tgChatId.value = data.chat_id || "";
+        var workers = data.worker_chat_ids
+          || (data.chat_id ? [data.chat_id] : []);
+        dom.tgWorkerChatIds.value = workers.join("\n");
+        updateWorkerCount();
         dom.tgAdminChatId.value = data.admin_chat_id || "";
         setTgBadge(!!data.configured);
         tgState.loaded = true;
+        tgState.saved = snapshotTelegram();
       })
       .catch(function (err) {
         setTgStatus("Load thất bại: " + err.message, "fail");
@@ -352,6 +384,7 @@
     })
       .then(function (data) {
         setTgBadge(!!data.configured);
+        tgState.saved = snapshotTelegram();
         var extra = data.persist_error ? " (cảnh báo: " + data.persist_error + ")" : "";
         setTgStatus("Đã lưu." + extra, data.persist_error ? "fail" : "ok");
       })
@@ -381,6 +414,92 @@
         tgState.busy = false;
         dom.tgTest.disabled = false;
       });
+  }
+
+  // ── Bot group discovery ──────────────────────────────────────────────────
+  var DISCOVER_WARNINGS = {
+    webhook_active: "Bot đang dùng webhook — tắt webhook để quét bằng getUpdates.",
+    no_token: "Chưa có bot token — nhập token rồi Lưu trước khi quét.",
+    api_error: "Lỗi gọi Telegram API — thử lại sau.",
+    scan_in_progress: "Đang quét, đợi chút rồi thử lại.",
+  };
+
+  function checkedIds() {
+    if (!dom.tgDiscoverList) return [];
+    return Array.prototype.slice
+      .call(dom.tgDiscoverList.querySelectorAll('input[type="checkbox"]:checked'))
+      .map(function (cb) { return cb.value; });
+  }
+
+  function applyDiscoverSelection() {
+    // Gom checked + union hiện có, dedup (Set), loại admin id, cap 20 — khớp
+    // server max_length=20 + admin-distinct. Client tự làm (không có sẵn JS reuse).
+    var admin = dom.tgAdminChatId.value.trim();
+    var merged = Array.from(new Set(parseWorkerChatIds().concat(checkedIds())))
+      .filter(function (id) { return id && id !== admin; })
+      .slice(0, 20);
+    dom.tgWorkerChatIds.value = merged.join("\n");
+    updateWorkerCount();
+    setTgStatus("Đã chọn " + merged.length + " nhóm. Nhớ bấm Lưu.", null);
+  }
+
+  function renderDiscoverList(chats, warning) {
+    if (!dom.tgDiscoverList) return;
+    dom.tgDiscoverList.replaceChildren();
+    if (warning) {
+      var w = document.createElement("div");
+      w.className = "input-hint";
+      w.textContent = DISCOVER_WARNINGS[warning] || ("Cảnh báo: " + warning);
+      dom.tgDiscoverList.appendChild(w);
+      return;
+    }
+    chats = chats || [];
+    if (!chats.length) {
+      var empty = document.createElement("div");
+      empty.className = "input-hint";
+      empty.textContent =
+        "Không thấy nhóm nào — thêm bot vào nhóm / gõ /start rồi quét lại.";
+      dom.tgDiscoverList.appendChild(empty);
+      return;
+    }
+    var have = new Set(parseWorkerChatIds());
+    chats.forEach(function (c) {
+      var label = document.createElement("label");
+      label.className = "telegram-discover-item";
+      var cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = c.id;
+      cb.checked = have.has(c.id);
+      var span = document.createElement("span");
+      // [C7] textContent — title attacker-controlled, KHÔNG innerHTML.
+      span.textContent = c.title + " (" + c.id + ")";
+      label.append(cb, span);
+      dom.tgDiscoverList.appendChild(label);
+    });
+    var apply = document.createElement("button");
+    apply.type = "button";
+    apply.className = "btn btn-primary btn-small";
+    apply.textContent = "Chọn nhóm";
+    apply.addEventListener("click", applyDiscoverSelection);
+    dom.tgDiscoverList.appendChild(apply);
+  }
+
+  function discoverGroups() {
+    // [C10] KHÔNG POST config (tránh persist nửa vời / wipe worker_chat_ids).
+    if (formDirty()) {
+      setTgStatus("Lưu cấu hình (Lưu) trước khi quét nhóm.", "fail");
+      return;
+    }
+    dom.tgDiscover.disabled = true;  // [C13] chống double-click → 409
+    setTgStatus("Đang quét nhóm…", null);
+    api("/api/telegram/discover-chats")  // dùng token đã applied (đã Lưu)
+      .then(function (res) {
+        renderDiscoverList(res.chats, res.warning);
+        if (!res.warning) setTgStatus("Quét xong.", "ok");
+        else setTgStatus(DISCOVER_WARNINGS[res.warning] || res.warning, "fail");
+      })
+      .catch(function (err) { setTgStatus("Quét thất bại: " + err.message, "fail"); })
+      .finally(function () { dom.tgDiscover.disabled = false; });
   }
 
   // ── Paste modal ──────────────────────────────────────────────────────────
@@ -442,6 +561,10 @@
 
     if (dom.tgSave) dom.tgSave.addEventListener("click", saveTelegram);
     if (dom.tgTest) dom.tgTest.addEventListener("click", testTelegram);
+    if (dom.tgDiscover) dom.tgDiscover.addEventListener("click", discoverGroups);
+    if (dom.tgWorkerChatIds) {
+      dom.tgWorkerChatIds.addEventListener("input", updateWorkerCount);
+    }
 
     dom.modeSelect.addEventListener("change", function () {
       state.mode = dom.modeSelect.value;

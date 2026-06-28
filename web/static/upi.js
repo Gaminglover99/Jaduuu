@@ -15,6 +15,7 @@
     approveRetries: 500,
     maxOuterCycles: 2,
     plusCheckDelay: 60,
+    maxLiveQr: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -28,6 +29,8 @@
     maxOuterCycles:$('upi-max-outer-cycles'),
     jobTimeout:    $('upi-job-timeout'),
     plusCheckDelay:$('upi-plus-check-delay'),
+    maxLiveQr:     $('upi-max-live-qr'),
+    gateMetrics:   $('upi-gate-metrics'),
     notifyToggle:  $('upi-notify-toggle'),
     jobList:       $('upi-job-list'),
     jobSummary:    $('upi-job-summary'),
@@ -721,6 +724,17 @@
     } catch (err) { console.error(err); }
   });
 
+  if (dom.maxLiveQr) dom.maxLiveQr.addEventListener('change', async () => {
+    const val = parseInt(dom.maxLiveQr.value, 10);
+    if (isNaN(val) || val < 0 || val > 50) return;
+    try {
+      await api('/api/upi/config', {
+        method: 'POST', body: JSON.stringify({ max_live_qr: val }),
+      });
+      state.maxLiveQr = val;
+    } catch (err) { console.error(err); }
+  });
+
   dom.plusCheckDelay.addEventListener('change', async () => {
     const previous = state.plusCheckDelay;
     const val = readPlusCheckDelay();
@@ -777,6 +791,10 @@
     }
     if (snap.job_timeout) dom.jobTimeout.value = snap.job_timeout;
     if (snap.plus_check_delay != null) hydratePlusCheckDelay(snap.plus_check_delay);
+    if (snap.max_live_qr != null && dom.maxLiveQr) {
+      state.maxLiveQr = snap.max_live_qr;
+      dom.maxLiveQr.value = snap.max_live_qr;
+    }
 
     // Revoke blob cho job không còn trong snapshot (cleanup khi server clear).
     const incomingIds = new Set(snap.jobs.map((j) => j.id));
@@ -854,6 +872,39 @@
     dom.logPane.scrollTop = dom.logPane.scrollHeight;
   }
 
+  function applyGateMetrics(data) {
+    if (!dom.gateMetrics) return;
+    const groups = data.groups || [];
+    const liveTotal = data.live_total || 0;
+    const plusTotal = data.plus_total || 0;
+    const expiredTotal = data.expired_total || 0;
+    const errorTotal = data.error_total || 0;
+    // Counter độc lập với gate: VẪN hiện breakdown khi gate tắt (max_live_qr=0)
+    // miễn còn group hoặc còn stats. Chỉ ẩn hẳn khi rỗng hoàn toàn.
+    if (groups.length === 0 && liveTotal === 0
+        && plusTotal === 0 && expiredTotal === 0 && errorTotal === 0) {
+      dom.gateMetrics.style.display = 'none';
+      dom.gateMetrics.innerHTML = '';
+      return;
+    }
+    const gateOn = !!data.max_live_qr;
+    const parts = groups.map((g, i) => {
+      const p = g.plus || 0, e = g.expired || 0, er = g.error || 0;
+      // Phần live/limit chỉ có nghĩa khi gate bật.
+      const liveStr = gateOn ? ` · live ${g.live}/${g.limit}` : '';
+      const full = gateOn && g.live >= g.limit;
+      return `<span class="upi-gate-group${full ? ' upi-gate-full' : ''}">`
+        + `Nhóm ${i + 1}: ✅${p} ⌛${e} ❌${er}${liveStr}</span>`;
+    });
+    const waiting = data.waiting
+      ? ` · <span class="upi-gate-wait">chờ slot: ${data.waiting}</span>`
+      : '';
+    const capStr = gateOn ? ` · tổng live ${liveTotal}/${data.capacity}` : '';
+    dom.gateMetrics.innerHTML = parts.join(' · ')
+      + ` · tổng Plus ${plusTotal}` + capStr + waiting;
+    dom.gateMetrics.style.display = '';
+  }
+
   SseBus.on('upi', (data) => {
     if (data.type === 'snapshot') applySnapshot(data);
     else if (data.type === 'job') applyJobUpdate(data.job);
@@ -862,6 +913,7 @@
       api('/api/upi/jobs').then(applySnapshot).catch(console.error);
     }
     else if (data.type === 'log') applyLog(data.job_id, data.line);
+    else if (data.type === 'gate') applyGateMetrics(data);
   });
 
   // ── Init ──────────────────────────────────────────────────────────
@@ -877,6 +929,10 @@
     }
     if (cfg.job_timeout) dom.jobTimeout.value = cfg.job_timeout;
     if (cfg.plus_check_delay != null) hydratePlusCheckDelay(cfg.plus_check_delay);
+    if (cfg.max_live_qr != null && dom.maxLiveQr) {
+      dom.maxLiveQr.value = cfg.max_live_qr;
+      state.maxLiveQr = cfg.max_live_qr;
+    }
     state.approveRetries = cfg.approve_retries;
     dom.notifyToggle.checked = !!cfg.notify_enabled;
   }).catch(() => {});

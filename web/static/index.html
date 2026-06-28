@@ -253,6 +253,18 @@
         <span id="upi-plus-check-delay-hint" class="input-hint">
           Nên ≤ vài giờ do TTL access-token; delay quá lớn có thể check false-negative.
         </span>
+        <span class="settings-divider" aria-hidden="true"></span>
+        <label class="input-group config-field-short" title="Giới hạn số QR còn sống mỗi worker group (0 = tắt). Chống flood Telegram.">
+          <span class="input-label">Live QR / nhóm</span>
+          <input type="number" id="upi-max-live-qr" value="0" min="0" max="50" step="1"
+            aria-describedby="upi-max-live-qr-hint" />
+        </label>
+        <span id="upi-max-live-qr-hint" class="input-hint">
+          0 = tắt gate. Capacity = số nhóm × giá trị này; QR hết hạn nhả slot (rolling).
+        </span>
+      </div>
+      <div class="card-settings-row">
+        <div id="upi-gate-metrics" class="upi-gate-metrics" style="display:none;"></div>
       </div>
     </div>
     <div class="card-actions">
@@ -640,7 +652,7 @@
         <p class="settings-hint muted">
           Bot token lấy từ <code>@BotFather</code>; Chat ID lấy qua <code>@userinfobot</code>.
           Khi bật <strong>Gửi Telegram</strong>, nhóm worker nhận ảnh QR + thời gian hết hạn rồi được reply tag trạng thái Plus.
-          Nhóm admin chỉ nhận combo <code>email|password|secret</code> khi account được xác nhận Plus. Hai Chat ID phải khác nhau.
+          Nhóm admin chỉ nhận combo <code>email|password|secret</code> khi account được xác nhận Plus. Admin phải khác mọi nhóm worker. Nhập nhiều worker (mỗi dòng 1 nhóm) để cân bằng tải.
         </p>
 
         <label class="input-group">
@@ -648,9 +660,23 @@
           <input type="text" id="telegram-bot-token" placeholder="123456:ABC-DEF..." spellcheck="false" autocomplete="off" />
         </label>
         <label class="input-group">
-          <span class="input-label">Worker Chat ID</span>
-          <input type="text" id="telegram-chat-id" placeholder="vd: 123456789 hoặc -100123..." spellcheck="false" autocomplete="off" />
+          <span class="input-label">Worker Chat IDs (mỗi nhóm 1 dòng)</span>
+          <textarea id="telegram-worker-chat-ids" class="combo-textarea" rows="3" placeholder="-100111&#10;-100222&#10;-100333" spellcheck="false" autocomplete="off"></textarea>
+          <span class="input-hint" id="telegram-worker-count">0 nhóm</span>
         </label>
+        <div class="input-group">
+          <div class="proxy-pool-toolbar">
+            <span class="input-label">Tự dò nhóm bot</span>
+            <span class="settings-toolbar-spacer"></span>
+            <button id="telegram-discover" class="btn btn-ghost btn-small" type="button">🔍 Quét nhóm</button>
+          </div>
+          <span class="input-hint">
+            Bot phải đã được thêm vào nhóm. Không thấy → gõ <code>/start</code> trong nhóm
+            ngay trước khi quét rồi quét lại. (Token dùng chung với tool khác có thể ẩn nhóm.)
+            Lưu cấu hình (Lưu) trước khi quét.
+          </span>
+          <div id="telegram-discover-list" class="telegram-discover-list"></div>
+        </div>
         <label class="input-group">
           <span class="input-label">Admin Chat ID</span>
           <input type="text" id="tg-admin-chat-id" placeholder="vd: -100987..." spellcheck="false" autocomplete="off" />
