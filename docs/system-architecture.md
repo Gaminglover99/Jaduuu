@@ -373,6 +373,37 @@
               └────────────────┘
 ```
 
+### UPI Per-Group Live-QR Gate (Anti-Flood)
+
+Chống flood Telegram khi nhiều account ra QR cùng lúc: giới hạn số QR còn-sống
+mỗi worker group, cân bằng tải qua nhiều group, rolling window theo `qr_expires_at`.
+
+```
+config: upi.max_live_qr (0=tắt, [0,50])  ·  telegram.worker_chat_ids (list, cap 20)
+capacity = #worker_group × max_live_qr
+
+_worker_loop:
+  job_id = queue.get()
+  await _await_qr_slot()        ← GATE (đếm-ở-đầu): block khi sum(live) >= capacity
+  _run_job(job)                   (block ở đây = job CHƯA probe → Option A)
+      └─ probe → QR → _notify_telegram:
+            group = _pick_group()              ← least-loaded (tie: list-order)
+            mid = notify_upi_qr(chat_id=group) ← gửi đúng group
+            if group & valid qr_expires_at:
+                _acquire_qr_slot()  ← live[group]++ (dưới _qr_slot_cond)
+                                       + schedule expiry timer (slot_id=job:mid)
+
+expiry timer → _release_slot(slot_id): live[group]-- + cond.notify_all() → gate mở
+cleanup (cancel/delete/clear/shutdown) → _release_job_slot(job_id)
+SSE {type:"gate"} → upi.js applyGateMetrics() render per-group live/limit + waiting
+```
+
+Overshoot ≤ `max_concurrent` chấp nhận (use-case QR-rate thấp → set max_concurrent
+cao). Slot key theo `slot_id` (1 job re-runnable phát nhiều QR); retry không nhả
+slot QR cũ (sống tới expiry riêng). Validate 4 lớp (Pydantic + setter + DB
+type-validator + runtime clamp). Admin group distinct với mọi worker (combo
+plaintext không lọt vào worker group).
+
 ### Proxy Health-Check Loop (All Login Flows)
 
 ```
