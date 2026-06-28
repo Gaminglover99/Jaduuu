@@ -504,6 +504,13 @@ async def _stripe_confirm_upi(
     ppage_id = init_data.get("id") or ""
     init_checksum = init_data["init_checksum"]
 
+    # expected_amount phải khớp số tiền Stripe tính (gồm thuế). Đọc từ init
+    # response total_summary/invoice. Capture gen-QR dùng 186348 (đã gồm thuế).
+    _ts = init_data.get("total_summary") or {}
+    _inv = init_data.get("invoice") or {}
+    expected_amount = _ts.get("total") or _inv.get("total") or 0
+    log(f"        expected_amount={expected_amount}")
+
     client_attribution_metadata = {
         "checkout_config_id": init_config_id,
         "checkout_session_id": session_id,
@@ -524,17 +531,17 @@ async def _stripe_confirm_upi(
     pmd_client_attribution["merchant_integration_source"] = "elements"
     pmd_client_attribution["merchant_integration_version"] = "2021"
 
-    # Compute js_checksum + rv_timestamp từ token_config (extract live).
-    if token_config is not None:
-        from . import stripe_token as _st
-        tokens = _st.build_token_fields(ppage_id=ppage_id, config=token_config)
-        js_checksum = tokens["js_checksum"]
-        rv_timestamp = tokens["rv_timestamp"]
-        log(f"        token: js_checksum={_short(js_checksum, 14, 6)}  rv_ts={_short(rv_timestamp, 14, 6)}")
-    else:
-        js_checksum = None
-        rv_timestamp = None
-        log(f"        {_yellow('⚠')} thiếu token_config — submit không có js_checksum")
+    # Compute js_checksum + rv_timestamp từ token_config (extract live hoặc pinned).
+    from . import stripe_token as _st
+    if token_config is None:
+        # Fallback known-good build 39914d4bef thay vì submit token rỗng.
+        token_config = _st.DEFAULT_CONFIG
+        log(f"        {_yellow('⚠')} thiếu token_config — dùng pinned DEFAULT_CONFIG ({token_config.version})")
+    tokens = _st.build_token_fields(ppage_id=ppage_id, config=token_config)
+    js_checksum = tokens["js_checksum"]
+    rv_timestamp = tokens["rv_timestamp"]
+    js_version = token_config.version
+    log(f"        token: js_checksum={_short(js_checksum, 14, 6)}  rv_ts={_short(rv_timestamp, 14, 6)}  ver={js_version}")
 
     form = _to_form({
         "_stripe_version": _STRIPE_VERSION,
@@ -557,7 +564,7 @@ async def _stripe_confirm_upi(
             "session_id": elements_session_id,
             "stripe_js_id": stripe_js_id,
         },
-        "expected_amount": 0,
+        "expected_amount": expected_amount,
         "expected_payment_method_type": "upi",
         "guid": _stripe_guid(),
         "init_checksum": init_checksum,
@@ -584,18 +591,20 @@ async def _stripe_confirm_upi(
             },
             "client_attribution_metadata": pmd_client_attribution,
             "payment_user_agent": (
-                "stripe.js/e5ebd5e1e6; stripe-js-v3/e5ebd5e1e6; "
+                f"stripe.js/{js_version}; stripe-js-v3/{js_version}; "
                 "payment-element; deferred-intent"
             ),
             "referrer": "https://chatgpt.com",
             "time_on_page": int(time.time() * 1000) % 100000,
             "type": "upi",
-            "upi": {"vpa": vpa},
+            # KHÔNG gửi upi.vpa — flow QR thật (capture gen-QR) chạy chế độ
+            # "display QR" (user tự quét), payment_method_data[type]=upi đi
+            # thẳng tới payment_user_agent, không có [upi][vpa].
         },
         "return_url": (
             f"https://checkout.stripe.com/c/pay/{session_id}"
         ),
-        "version": "e5ebd5e1e6",
+        "version": js_version,
     })
 
     headers = {
@@ -628,7 +637,104 @@ async def _stripe_confirm_upi(
             f"{json.dumps(err)[:400]}"
         )
     log(f"        {_green('✓')} HTTP 200  confirm OK ({len(data) if isinstance(data, dict) else 0} keys)")
+
+    # QR có thể trả ngay trong confirm; nếu chưa → GET payment_pages poll.
+    png, svg = _extract_qr(data)
+    if not png:
+        log(f"        {_dim('confirm chưa có QR → poll GET /v1/payment_pages/{cs}')}")
+        png, svg = await _poll_payment_page(
+            sess,
+            session_id=session_id,
+            publishable_key=publishable_key,
+            stripe_js_id=stripe_js_id,
+            elements_session_id=elements_session_id,
+            profile=profile,
+            log=log,
+            proxies=proxies,
+        )
+    if png:
+        log(f"        {_green('✓ QR')} {_short(png, 40, 12)}")
+        if isinstance(data, dict):
+            data["_qr_png"] = png
+            data["_qr_svg"] = svg
+    else:
+        pi = data.get("payment_intent") if isinstance(data, dict) else None
+        log(f"        {_yellow('⚠')} chưa lấy được QR (payment_intent={'null' if pi is None else 'set'})")
     return data
+
+
+def _extract_qr(j: Any) -> tuple[str | None, str | None]:
+    """Lấy UPI QR image url từ response confirm / payment_pages.
+
+    QR ở: payment_intent.next_action
+            .upi_handle_redirect_or_display_qr_code.qr_code.image_url_png
+    """
+    try:
+        pi = j.get("payment_intent") or {}
+        na = pi.get("next_action") or {}
+        qr = (na.get("upi_handle_redirect_or_display_qr_code") or {}).get("qr_code") or {}
+        return qr.get("image_url_png"), qr.get("image_url_svg")
+    except Exception:
+        return None, None
+
+
+async def _poll_payment_page(
+    sess: Any,
+    *,
+    session_id: str,
+    publishable_key: str,
+    stripe_js_id: str,
+    elements_session_id: str | None,
+    profile: dict,
+    log,
+    proxies: dict | None = None,
+) -> tuple[str | None, str | None]:
+    """GET /v1/payment_pages/{cs} để lấy payment_intent.next_action QR."""
+    from urllib.parse import urlencode
+
+    params = {
+        "elements_session_client[client_betas][0]": "custom_checkout_server_updates_1",
+        "elements_session_client[client_betas][1]": "custom_checkout_manual_approval_1",
+        "elements_session_client[elements_init_source]": "custom_checkout",
+        "elements_session_client[referrer_host]": "chatgpt.com",
+        "elements_session_client[stripe_js_id]": stripe_js_id,
+        "elements_session_client[locale]": "en",
+        "elements_session_client[is_aggregation_expected]": "false",
+        "elements_options_client[saved_payment_method][enable_save]": "auto",
+        "elements_options_client[saved_payment_method][enable_redisplay]": "auto",
+        "key": publishable_key,
+        "_stripe_version": _STRIPE_VERSION,
+    }
+    if elements_session_id:
+        params["elements_session_client[session_id]"] = elements_session_id
+    url = _STRIPE_PAGE_URL.format(id=session_id) + "?" + urlencode(params)
+    headers = {
+        "Accept": "application/json",
+        "Origin": "https://js.stripe.com",
+        "Referer": "https://js.stripe.com/",
+        "User-Agent": _USER_AGENT,
+        "sec-ch-ua": _SEC_CH_UA,
+        "sec-ch-ua-mobile": _SEC_CH_UA_MOBILE,
+        "sec-ch-ua-platform": _SEC_CH_UA_PLATFORM,
+        "Accept-Language": "en-IN,en;q=0.9",
+    }
+    # Poll vài lần — payment_intent.next_action có thể cần chút thời gian.
+    for attempt in range(1, 5):
+        resp = await sess.get(url, headers=headers, timeout=30, proxies=proxies)
+        if resp.status_code != 200:
+            log(f"        {_yellow('⚠')} poll attempt {attempt} HTTP {resp.status_code}")
+            await asyncio.sleep(1.0)
+            continue
+        try:
+            j = resp.json()
+        except Exception:
+            await asyncio.sleep(1.0)
+            continue
+        png, svg = _extract_qr(j)
+        if png:
+            return png, svg
+        await asyncio.sleep(1.0)
+    return None, None
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -776,11 +882,15 @@ async def _attempt_subscribe(
             "confirm_keys": list(confirm_data)[:20] if isinstance(confirm_data, dict) else [],
         }
     result = approve_data.get("result") if isinstance(approve_data, dict) else None
+    qr_png = confirm_data.get("_qr_png") if isinstance(confirm_data, dict) else None
+    qr_svg = confirm_data.get("_qr_svg") if isinstance(confirm_data, dict) else None
     return {
         "ok": result == "approved",
         "stage": "approve",
         "result": result,
         "approve": approve_data,
+        "qr_png": qr_png,
+        "qr_svg": qr_svg,
         "confirm_keys": list(confirm_data)[:20],
     }
 
@@ -863,34 +973,15 @@ async def run_pay_upi(
             stripe_js_id=stripe_js_id, log=log, proxies=policy.dict_for(4),
         )
 
-        # Section 5a: Token config (cùng proxy với step 5 confirm)
-        proxy_tag5 = "via proxy" if policy.dict_for(5) else "DIRECT"
-        log(f"\n{_bold(_cyan('▸ STEP 5a'))}  Stripe token config (auto-fetch + extract) {_dim('(' + proxy_tag5 + ')')}")
-        from pathlib import Path as _Path
-        fallback_dirs = [
-            _Path("runtime/cache/stripe_bundles_default"),
-            _Path("/tmp/stripe_har_dump"),
-        ]
-        fallback_dir = next(
-            (
-                d for d in fallback_dirs
-                if d.is_dir() and any(d.glob("*custom*checkout*.js"))
-            ),
-            None,
+        # Section 5a: Token config pinned theo build đã reverse từ capture gen-QR.
+        token_config = _st.DEFAULT_CONFIG
+        log(f"\n{_bold(_cyan('▸ STEP 5a'))}  Stripe token config (pinned)")
+        log(
+            f"        {_green('✓')} version={token_config.version}  "
+            f"rv_ts={token_config.rv_ts!r}  "
+            f"rv={_short(token_config.rv, 12, 8)}  "
+            f"sv={_short(token_config.sv, 12, 8)}"
         )
-        try:
-            token_config = await _st.extract_config_live(
-                sess, log=log, use_cache=True, fallback_dir=fallback_dir,
-                proxies=policy.dict_for(5),
-            )
-            log(
-                f"        {_green('✓')} shift={token_config.shift}  "
-                f"rv={_short(token_config.rv, 8, 4)}  sv={_short(token_config.sv, 8, 4)}"
-            )
-        except _st.StripeTokenExtractError as exc:
-            log(f"        {_red('✗')} extract config FAIL: {exc}")
-            log(f"        {_yellow('⚠')} fallback: confirm với token rỗng (Stripe có thể reject)")
-            token_config = None
 
         # Section 5-6: Spam loop (confirm + approve)
         if sub_count > 1:
@@ -995,10 +1086,16 @@ async def run_pay_upi(
                 await asyncio.sleep(delay)
 
         ok = counts["approved"] > 0
+        qr_png = next((h.get("qr_png") for h in history if h.get("qr_png")), None)
+        qr_svg = next((h.get("qr_svg") for h in history if h.get("qr_svg")), None)
+        if qr_png:
+            log(f"\n  {_green('● QR PNG')} {qr_png}")
         return {
             "ok": ok,
             "stage": "spam_summary" if sub_count > 1 else "approve",
             "result": "approved" if ok else (history[-1].get("result") if history else None),
+            "qr_png": qr_png,
+            "qr_svg": qr_svg,
             "checkout_session_id": session_id,
             "profile": profile,
             "sub_count": sub_count,

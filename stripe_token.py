@@ -82,19 +82,31 @@ class StripeTokenConfig:
     """Config extract từ Stripe bundle. Tất cả values cần để compute token.
 
     Thay đổi mỗi build → cần re-extract khi bundle hash thay đổi.
+
+    Defaults = build `39914d4bef` (reverse-verified byte-perfect với capture
+    gen-QR). Cho phép khởi tạo `StripeTokenConfig()` không tham số làm
+    known-good fallback khi live-extraction fail.
     """
-    bundle_hash: str       # SHA256 hash của bundle source — invalidate cache
-    shift: int             # Caesar shift (verified hiện tại = 11)
-    rv_ts: str             # constants module 114 sK
-    rv: str                # constants module 114 dG
-    sv: str                # constants module 114 QJ
+    bundle_hash: str = "pinned_39914d4bef"  # SHA256 bundle source / pin marker
+    shift: int = 11                          # Caesar shift (verified = 11)
+    rv_ts: str = "2024-01-01 00:00:00 -0000"  # constants module 114 sK
+    rv: str = "39914d4bef8476c9976134c4ef0b34d98b797b10"  # module 114 dG
+    sv: str = (                               # constants module 114 QJ
+        "7a30c3fb37649535229854d255ec944cca85c363e8223ef4c19225b0388c8c81"
+    )
+    version: str = "39914d4bef"              # k.h — confirm `version` + payment_user_agent
 
     def __repr__(self) -> str:
         return (
             f"StripeTokenConfig(bundle_hash={self.bundle_hash[:12]}…, "
-            f"shift={self.shift}, "
+            f"shift={self.shift}, version={self.version}, "
             f"rv_ts={self.rv_ts!r}, rv={self.rv[:12]}…, sv={self.sv[:12]}…)"
         )
+
+
+# Known-good config pinned tới build `39914d4bef` (capture gen-QR). Dùng làm
+# fallback khi live-extraction fail, hoặc khi muốn bỏ qua extract hẳn.
+DEFAULT_CONFIG = StripeTokenConfig()
 
 
 class StripeTokenExtractError(Exception):
